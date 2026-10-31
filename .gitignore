@@ -34,3 +34,5 @@ doc/doxygen_output/
 test.py
 dummy.py
 dummy.ipynb
+# --- PBC data (developer download, see tools/build_conder_table.py) ---
+tools/raw/
