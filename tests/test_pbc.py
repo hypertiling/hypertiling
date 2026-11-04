@@ -1,13 +1,16 @@
 """Tests for hypertiling.pbc (Conder-based periodic boundary conditions)."""
 import importlib.util
+import math
 import os
 import random
 import re
 import subprocess
 import sys
 import textwrap
+import time
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -644,21 +647,21 @@ def test_infinite_groups_raise(text):
 
 
 def test_lookahead_cap(monkeypatch):
-    """Exactly 16 lookaheads are allowed.  In tight tables the faces of R126.15 need 16 and finish, and those of
-    R136.57 need 17 and stop; with room to spare, both finish."""
-    relators = todd_coxeter.map_relators(_map("R126.15"))
-    enumeration = todd_coxeter._Enumeration(relators, FACES, 68)
+    """Exactly 16 lookaheads are allowed.  The 49 faces of R49.56 need 16 in a table of 52 and finish, and 17 in
+    a table of 51 and stop; with room to spare, they finish.  (These sizes depend on the order of the relators in
+    map_relators; recompute them when it changes.)"""
+    relators = todd_coxeter.map_relators(_map("R49.56"))
+    full = todd_coxeter.enumerate_cosets(relators, FACES)
+    assert full.index == 49
+    enumeration = todd_coxeter._Enumeration(relators, FACES, 52)
     enumeration.run()
     assert enumeration.lookaheads == todd_coxeter.MAX_LOOKAHEADS == 16
-    assert enumeration.standardised() == todd_coxeter.enumerate_cosets(relators, FACES).perms
-    relators = todd_coxeter.map_relators(_map("R136.57"))
-    with pytest.raises(RuntimeError, match=r"max_cosets=73 cosets: the table is full, and 16 lookaheads have not "
+    assert enumeration.standardised() == full.perms
+    with pytest.raises(RuntimeError, match=r"max_cosets=51 cosets: the table is full, and 16 lookaheads have not "
                                            r"made enough room\.  .* otherwise raise max_cosets\.$"):
-        todd_coxeter.enumerate_cosets(relators, FACES, max_cosets=73)
-    full = todd_coxeter.enumerate_cosets(relators, FACES)
-    assert full.index == 70
+        todd_coxeter.enumerate_cosets(relators, FACES, max_cosets=51)
     monkeypatch.setattr(todd_coxeter, "MAX_LOOKAHEADS", 17)
-    assert todd_coxeter.enumerate_cosets(relators, FACES, max_cosets=73).perms == full.perms
+    assert todd_coxeter.enumerate_cosets(relators, FACES, max_cosets=51).perms == full.perms
 
 
 def test_lookahead_in_a_tiny_table():
@@ -779,12 +782,13 @@ def test_map_relators_dual_keeps_the_listed_exponents():
     entry, dual = _map("R2.1"), _map("R2.1*")
     relators = todd_coxeter.map_relators(dual)
     assert relators == todd_coxeter.map_relators(entry)  # the same group
-    assert relators[:2] == [[R] * 3, [S] * 8]  # R^3 and S^8 of the listed {3,8}, not R^8 and S^3
+    assert [R] * 3 in relators and [S] * 8 in relators  # R^3 and S^8 of the listed {3,8}, not R^8 and S^3
+    assert [R] * 8 not in relators and [S] * 3 not in relators
     assert todd_coxeter.enumerate_cosets(relators).index == 96
     assert todd_coxeter.enumerate_cosets(relators, VERTICES).index == dual.sites == 6
     assert todd_coxeter.enumerate_cosets(relators, FACES).index == entry.sites == 16
     # the dual's own p and q add R^8 to R^3, so R and then S = R^-1 * (R * S) become trivial
-    wrong = todd_coxeter.triangle_relators(dual.p, dual.q) + words.parse_relators(dual.relators)
+    wrong = words.parse_relators(dual.relators) + todd_coxeter.triangle_relators(dual.p, dual.q)
     assert todd_coxeter.enumerate_cosets(wrong).index == 2
 
 
@@ -808,8 +812,8 @@ def test_map_relators_contents():
         conder_words = words.parse_relators(m.relators)
         relators = todd_coxeter.map_relators(m)
         triangle = todd_coxeter.triangle_relators(m.p, m.q)
-        assert relators[:6] == triangle
-        assert relators[6:] == [w for i, w in enumerate(conder_words) if w not in triangle + conder_words[:i]]
+        first = [w for i, w in enumerate(conder_words) if w not in conder_words[:i]]  # Conder's first, then the rest
+        assert relators == first + [w for w in triangle if w not in first]
         assert todd_coxeter.map_relators(m._replace(label=m.label + "*", p=m.q, q=m.p, dual=True)) == relators
 
 
@@ -899,3 +903,199 @@ def test_random_presentations():
                 continue
             assert squeezed.perms == table.perms
     assert finite > 50
+
+
+# --- Step 5: enumeration sweep over Conder's data (slow) ----------------------
+
+# The elements of a map's group (cosets of the trivial subgroup) are enumerated only up to this order.
+SWEEP_MAX_ORDER = 2000
+# The slow sweep runs in chunks of genera, each taking one to two minutes, so that a failure names a range of
+# genera and a chunk can be rerun on its own, for example with pytest -m slow -k "genus-2-80".
+SWEEP_GENERA = [(2, 110), (111, 140), (141, 165), (166, 185), (186, 205), (206, 225), (226, 245), (246, 301)]
+# If set, the slow sweep writes one tab-separated line per enumeration to <PBC_SWEEP_LOG>/enumeration_genus_<a>-<b>.tsv.
+SWEEP_LOG = os.environ.get("PBC_SWEEP_LOG")
+
+
+class _Run(NamedTuple):
+    """One coset enumeration of the sweep."""
+
+    label: str
+    run: str  # faces, vertices, rotations, faces_conder_only or elements
+    expected: int  # the index the subgroup must have
+    index: int  # 0 if the enumeration gave up
+    defined: int
+    max_live: int
+    seconds: float
+    rst: int  # order of the permutation of R * S * T on the cosets (0 if the enumeration gave up)
+
+
+@pytest.fixture(scope="module")
+def maps():
+    """The listed maps, as ConderMap records."""
+    return conder._read_table()
+
+
+def _permutation_order(perm):
+    order, seen = 1, [False] * len(perm)
+    for c in range(len(perm)):
+        length = 0
+        while not seen[c]:
+            seen[c] = True
+            c = perm[c]
+            length += 1
+        order = math.lcm(order, length or 1)
+    return order
+
+
+def _closes(table, relators, subgroup):
+    """Every relator traces a closed loop from every coset, and every subgroup generator fixes coset 0.
+
+    This is the same check as in _check_table, but it maps all cosets at once, one letter at a time, which is
+    fast enough for the sweep.
+    """
+    columns = dict(zip((R, S, T), table.perms))
+    columns.update(zip((-R, -S, -T), _inverses(table)))
+    identity = list(range(table.index))
+    for w in relators:
+        cosets = identity
+        for x in w:
+            column = columns[x]
+            cosets = [column[c] for c in cosets]
+        if cosets != identity:
+            return False
+    for w in subgroup:
+        coset = 0
+        for x in w:
+            coset = columns[x][coset]
+        if coset != 0:
+            return False
+    return True
+
+
+def _sweep_entry(m):
+    """Enumerate the cosets of <R, T>, <S, T> and <R, S> in the group of a listed map, those of <R, T> with
+    Conder's relators alone (without the triangle relators), and the elements if the order is at most
+    SWEEP_MAX_ORDER.
+
+    Returns the runs and a list of problems.  There is none if every index is as expected, every table is
+    valid for all relators of map_relators (the triangle relators included), Conder's relators alone give the
+    same table of faces, the dual record has the same relators (so the cosets of <S, T> are the sites of the
+    dual item), and the order of R * S * T is the Petrie length (on the elements; on other cosets it divides it).
+    """
+    relators = todd_coxeter.map_relators(m)
+    problems = []
+    if todd_coxeter.map_relators(conder._dual(m)) != relators:
+        problems.append(f"{m.label}: the dual record has other relators")
+    jobs = [("faces", relators, FACES, m.order // (2 * m.p)),
+            ("vertices", relators, VERTICES, m.order // (2 * m.q)),
+            ("rotations", relators, ROTATIONS, 2),
+            ("faces_conder_only", words.parse_relators(m.relators), FACES, m.order // (2 * m.p))]
+    if m.order <= SWEEP_MAX_ORDER:
+        jobs.append(("elements", relators, [], m.order))
+    runs, perms = [], {}
+    for run, used, subgroup, expected in jobs:
+        start = time.perf_counter()
+        try:
+            table = todd_coxeter.enumerate_cosets(used, subgroup)
+        except RuntimeError as error:
+            runs.append(_Run(m.label, run, expected, 0, 0, 0, time.perf_counter() - start, 0))
+            problems.append(f"{m.label} {run}: {error}")
+            continue
+        seconds = time.perf_counter() - start
+        r, s, t = table.perms
+        rst = _permutation_order([t[s[r[c]]] for c in range(table.index)])
+        runs.append(_Run(m.label, run, expected, table.index, table.defined, table.max_live, seconds, rst))
+        perms[run] = table.perms
+        if table.index != expected:
+            problems.append(f"{m.label} {run}: index {table.index}, expected {expected}")
+        if not _closes(table, relators, subgroup):
+            problems.append(f"{m.label} {run}: the table is not valid")
+        if m.petrie % rst or (run == "elements" and rst != m.petrie):
+            problems.append(f"{m.label} {run}: R * S * T has order {rst}, but the Petrie length is {m.petrie}")
+    if "faces" in perms and "faces_conder_only" in perms and perms["faces"] != perms["faces_conder_only"]:
+        problems.append(f"{m.label}: Conder's relators alone give another table of faces")
+    return runs, problems
+
+
+def _report(problems):
+    return f"{len(problems)} problems:\n" + "\n".join(problems[:20])
+
+
+def test_sweep_chunks_cover_every_genus(maps):
+    genera = [g for lo, hi in SWEEP_GENERA for g in range(lo, hi + 1)]
+    assert genera == list(range(2, 302)) == sorted({m.genus for m in maps})
+
+
+def test_enumeration_subset(maps):
+    """The checks of the slow sweep on a random subset of the listed maps."""
+    sample = random.Random(5).sample(maps, 40)
+    problems = []
+    for m in sample:
+        runs, entry_problems = _sweep_entry(m)
+        assert [r.run for r in runs][:4] == ["faces", "vertices", "rotations", "faces_conder_only"]
+        assert len(runs) == 4 + (m.order <= SWEEP_MAX_ORDER)
+        problems += entry_problems
+    assert sum(m.order <= SWEEP_MAX_ORDER for m in sample) >= 10
+    assert not problems, _report(problems)
+
+
+def test_sweep_entry_reports_problems(maps, monkeypatch):
+    """_sweep_entry finds nothing wrong with the Klein quartic, but notices a wrong Petrie length, a wrong index
+    and a table of faces that differs without the triangle relators."""
+    (m,) = [m for m in maps if m.label == "R3.1"]
+    runs, problems = _sweep_entry(m)
+    assert problems == []
+    # on the 2 cosets of <R, S>, R and S act trivially and T swaps them
+    assert [(r.run, r.expected, r.index, r.rst) for r in runs] == [
+        ("faces", 56, 56, 8), ("vertices", 24, 24, 8), ("rotations", 2, 2, 2), ("faces_conder_only", 56, 56, 8),
+        ("elements", 336, 336, 8)]
+    _, problems = _sweep_entry(m._replace(petrie=7))
+    assert problems == [f"R3.1 {run}: R * S * T has order {rst}, but the Petrie length is 7" for run, rst in
+                        [("faces", 8), ("vertices", 8), ("rotations", 2), ("faces_conder_only", 8), ("elements", 8)]]
+    map_relators = todd_coxeter.map_relators
+    monkeypatch.setattr(todd_coxeter, "map_relators", lambda m: map_relators(m) + [[R]])  # PGL(2,7) collapses to <T>
+    _, problems = _sweep_entry(m)
+    for problem in ["R3.1 faces: index 1, expected 56", "R3.1 elements: index 2, expected 336",
+                    "R3.1 faces_conder_only: the table is not valid",
+                    "R3.1: Conder's relators alone give another table of faces"]:
+        assert problem in problems
+
+
+@pytest.mark.parametrize("label, petrie", [("R2.6", 2), ("R3.1", 8)])
+def test_petrie_length_is_the_order_of_rst(maps, label, petrie):
+    (m,) = [m for m in maps if m.label == label]
+    runs, problems = _sweep_entry(m)
+    assert problems == []
+    assert (m.petrie, runs[-1].run, runs[-1].rst) == (petrie, "elements", petrie)
+
+
+def test_largest_maps_enumerate_in_seconds(maps):
+    """The largest lattices, 4,096 sites, are the faces of the two maps of order 24,576."""
+    most = max(m.sites for m in maps)
+    largest = [m for m in maps if m.sites == most]
+    assert [(m.label, m.sites, m.order) for m in largest] == [("R257.1", 4096, 24576), ("R257.2", 4096, 24576)]
+    for m in largest:
+        start = time.perf_counter()
+        assert todd_coxeter.enumerate_cosets(todd_coxeter.map_relators(m), FACES).index == 4096
+        assert time.perf_counter() - start < 10
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("genera", SWEEP_GENERA, ids=lambda g: f"genus-{g[0]}-{g[1]}")
+def test_enumeration_sweep(maps, genera):
+    """Every listed map of these genera passes the checks of _sweep_entry."""
+    lo, hi = genera
+    chunk = [m for m in maps if lo <= m.genus <= hi]
+    runs, problems = [], []
+    for m in chunk:
+        entry_runs, entry_problems = _sweep_entry(m)
+        runs += entry_runs
+        problems += entry_problems
+    if SWEEP_LOG:
+        path = Path(SWEEP_LOG) / f"enumeration_genus_{lo}-{hi}.tsv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as f:
+            f.write("\t".join(_Run._fields) + "\n")
+            f.writelines("\t".join(f"{v:.6f}" if isinstance(v, float) else str(v) for v in r) + "\n" for r in runs)
+    assert len(runs) == 4 * len(chunk) + sum(m.order <= SWEEP_MAX_ORDER for m in chunk)
+    assert not problems, _report(problems)

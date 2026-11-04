@@ -94,7 +94,8 @@ clean = "rm -rf doc/_build"
 # --- Tool Configurations ---
 
 [tool.pytest.ini_options]
-addopts = "--doctest-modules"
+addopts = "--doctest-modules -m 'not slow'"
+markers = ["slow: full sweeps over Conder's data (deselected by default; run them with pytest -m slow)"]
 testpaths = ["src", "tests"]
 norecursedirs = [
   "hypervenv",

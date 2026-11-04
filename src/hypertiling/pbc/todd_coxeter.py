@@ -414,13 +414,22 @@ def map_relators(m):
     dual's own terms.  Its p and q would add R^q to R^p and make R^gcd(p,q)
     trivial; for R2.1* this collapses the group of order 96 to order 2.
 
+    Conder's relators come first.  The table is the same in any order, but
+    HLT scans the relators in turn, and scanning the long R^p and S^q first
+    defines many cosets that later coincide.  With the triangle relators
+    first, the elements of R185.69 ({96,96}) and R233.55 ({120,120}) filled
+    the default table of 10^6 cosets; with Conder's first they need 117,839
+    and 177,270, and no map of order <= 2,000 needs more than 276,991.  The
+    faces of all maps need 11.7 M cosets in total instead of 14.4 M, and the
+    vertices 4.3 M instead of 5.5 M.
+
     Returns
     -------
     list of list of int
-        The six triangle relators, then Conder's relators in their order,
-        leaving out exact repeats (such as T^2), which would only be scanned
-        twice.
+        Conder's relators in their order, then the six triangle relators,
+        leaving out exact repeats (such as T^2, which Conder lists first),
+        which would only be scanned twice.
     """
     p, q = (m.q, m.p) if m.dual else (m.p, m.q)
-    relators = triangle_relators(p, q) + words.parse_relators(m.relators)
+    relators = words.parse_relators(m.relators) + triangle_relators(p, q)
     return [list(w) for w in dict.fromkeys(map(tuple, relators))]
