@@ -17,8 +17,11 @@ known, and on the same items as the tests above.
 
 The tests of step 7 build the lattice of every menu item with ``graph.map_graph`` and check its invariants,
 among them that no sphere around a site has more sites than in the infinite lattice.  The full sweep is slow;
-the fast suite runs it on a sample.
+the fast suite runs it on a sample.  The last tests are about the check that graph.py runs on every lattice it
+builds: every site has p sides, and every vertex q sites around it.
 """
+import contextlib
+import io
 import os
 import random
 import re
@@ -454,6 +457,7 @@ def test_map_graph_is_coset_graph_of_conders_relators(label):
     g = graph.coset_graph(p, q, m.relators, dual=m.dual)
     assert g.nbrs == _map_graph(m).nbrs
     assert g.table.perms == _map_graph(m).table.perms
+    assert g.sides == _map_graph(m).sides  # map_graph numbers the edges with Conder's relators alone
 
 
 @by_item
@@ -704,12 +708,13 @@ def _grc_spheres(p, q, layers):
     return tuple(np.bincount(distances.astype(np.int64)).tolist())
 
 
-def _check_lattice(m, nbrs, perms):
+def _check_lattice(m, nbrs, perms, sides=None):
     """Check the lattice of a menu item against the invariants of step 7.
 
-    nbrs are the neighbour lists of the lattice of m, and perms the permutations of R, S and T on its sites.
-    Returns the number of sites at distance 0, 1, ... from site 0 (empty if the graph is not connected) and a
-    list of problems.  There is none if:
+    nbrs are the neighbour lists of the lattice of m, perms the permutations of R, S and T on its sites, and sides
+    the edges on their sides, if given.  Returns the number of sites at distance 0, 1, ... from site 0 (empty if
+    the graph is not connected), a list of problems, and the fewest different sites around a vertex (0 without
+    sides).  There is no problem if:
 
     * there are m.sites sites with p entries each, and the adjacency matrix A is symmetric, every row sums to
       p, and A sums to Order/2, which is twice the number of edges;
@@ -719,7 +724,8 @@ def _check_lattice(m, nbrs, perms):
     * P_x A P_x^T = A for the permutations of x = R, S and T.  In the lists, R and S keep the cyclic order of
       the neighbours and T reverses it, and X (R, or S for a dual) and T fix site 0 and act on its sides as the
       dihedral group of order 2p: X shifts its list by one place and T reverses it;
-    * no sphere around site 0 has more sites than the sphere of the same radius in the infinite {p,q} lattice.
+    * no sphere around site 0 has more sites than the sphere of the same radius in the infinite {p,q} lattice;
+    * with sides, every site has p sides and every vertex q sites around it (graph._tiling_problems).
     """
     problems = []
     n, p, mult = len(nbrs), m.p, m.multiplicity
@@ -751,6 +757,13 @@ def _check_lattice(m, nbrs, perms):
             problem(f"the sites have {sorted(distinct)} distinct neighbours, expected p/m = {p // mult}")
     elif A.toarray().tolist() != [[p]] or mult != p:
         problem(f"the one site has the matrix {A.toarray().tolist()} and multiplicity {mult}, expected [[{p}]] and {p}")
+    around = 0
+    if sides is not None:
+        tiling = graph._tiling_problems(nbrs, sides, p, m.q, m.order // 4)
+        for text in tiling:
+            problem(text)
+        if not tiling:
+            around = min(len(set(cycle)) for cycle in graph._vertex_cycles(nbrs, sides))
 
     identity = list(range(n))
     permutations = all(sorted(perm) == identity for perm in perms)
@@ -778,14 +791,14 @@ def _check_lattice(m, nbrs, perms):
     distances = shortest_path(A, unweighted=True, indices=0)
     if not np.isfinite(distances).all():
         problem("the graph is not connected")
-        return (), problems
+        return (), problems, around
     spheres = tuple(np.bincount(distances.astype(np.int64)).tolist())
     lattice = _lattice_spheres(p, m.q, len(spheres) - 1)
     over = [r for r in range(len(spheres)) if spheres[r] > lattice[r]]
     if over:
         r = over[0]
         problem(f"{spheres[r]} sites at distance {r} from site 0, more than the {lattice[r]} of the infinite lattice")
-    return spheres, problems
+    return spheres, problems, around
 
 
 class _Item(NamedTuple):
@@ -796,6 +809,7 @@ class _Item(NamedTuple):
     q: int
     sites: int
     multiplicity: int
+    around: int  # the fewest different sites around a vertex: q unless a site touches a vertex more than once
     defined: int  # cosets defined by the enumeration
     max_live: int  # largest number of cosets alive at once
     seconds: float  # building the lattice: the coset enumeration and the neighbour lists
@@ -812,18 +826,26 @@ class _Item(NamedTuple):
 
 
 def _sweep_item(m):
-    """Build the lattice of a menu item with graph.map_graph and check it; returns an _Item and a list of problems."""
+    """Build the lattice of a menu item with graph.map_graph and check it; returns an _Item and a list of problems.
+
+    Building it must not print anything, such as the warning of graph.map_graph about a lattice that is not made of
+    p-gons with q of them at each vertex.
+    """
     start = time.perf_counter()
+    printed = io.StringIO()
     try:
-        g = graph.map_graph(m)
+        with contextlib.redirect_stdout(printed):
+            g = graph.map_graph(m)
     except RuntimeError as error:
-        return _Item(m.label, m.p, m.q, 0, m.multiplicity, 0, 0, time.perf_counter() - start, (), ()), \
+        return _Item(m.label, m.p, m.q, 0, m.multiplicity, 0, 0, 0, time.perf_counter() - start, (), ()), \
             [f"{m.label}: {error}"]
     seconds = time.perf_counter() - start
-    spheres, problems = _check_lattice(m, g.nbrs, g.table.perms)
+    spheres, problems, around = _check_lattice(m, g.nbrs, g.table.perms, g.sides)
+    if printed.getvalue():
+        problems.append(f"{m.label}: building it printed {printed.getvalue().strip()!r}")
     lattice = _lattice_spheres(m.p, m.q, len(spheres) - 1) if spheres else ()
-    return _Item(m.label, m.p, m.q, len(g.nbrs), m.multiplicity, g.table.defined, g.table.max_live, seconds, spheres,
-                 lattice), problems
+    return _Item(m.label, m.p, m.q, len(g.nbrs), m.multiplicity, around, g.table.defined, g.table.max_live, seconds,
+                 spheres, lattice), problems
 
 
 def _menu_items(lo=2, hi=301):
@@ -954,37 +976,45 @@ def test_invariant_subset():
         item, item_problems = _sweep_item(m)
         assert item.sites == m.sites == sum(item.spheres)
         assert item.lattice == _lattice_spheres(m.p, m.q, len(item.spheres) - 1)
+        assert 1 <= item.around <= m.q
         problems += item_problems
     assert any(m.dual for m in sample) and any(not m.dual for m in sample)
     assert any(m.multiplicity == 1 for m in sample) and any(m.multiplicity > 1 for m in sample)
     assert not problems, _report(problems)
 
 
-@pytest.mark.parametrize("label, spheres, agree", [
-    ("R2.6", (1,), 0),  # one site
-    ("R3.10", (1, 1), 0),  # two sites that share all 8 edges
-    ("R5.12", (1, 2, 1), 0),  # a 4-cycle, every entry 4
-    ("R2.1*", (1, 4, 1), 0),  # an octahedron, every entry 2
-    ("R99.13", (1, 8, 32, 40, 16, 1), 1),  # girth 4: 32 sites at distance 2, not 56
-    ("R99.13*", (1, 8, 32, 40, 16, 1), 1),
-    ("R101.25", (1, 4, 8, 12, 16, 18, 16, 12, 8, 4, 1), 0),  # the 10 x 10 square torus with double edges
-    ("R2.1", (1, 3, 6, 5, 1), 2),  # the Moebius-Kantor graph, girth 6
-    ("R3.1", (1, 3, 6, 12, 15, 18, 1), 3),  # Klein's quartic, girth 7: the infinite lattice has 18 at distance 4
-    ("R3.1*", (1, 7, 14, 2), 1),
-    ("R146.2", (1, 3, 6, 12, 18, 30, 45, 72, 111, 174, 270, 420, 654, 857, 678, 440, 203, 64, 2), 12),  # the most
+@pytest.mark.parametrize("label, spheres, agree, around", [
+    ("R2.6", (1,), 0, 1),  # one site, which touches its one vertex 8 times
+    ("R3.10", (1, 1), 0, 2),  # two sites that share all 8 edges
+    ("R5.12", (1, 2, 1), 0, 4),  # a 4-cycle, every entry 4
+    ("R2.1*", (1, 4, 1), 0, 3),  # an octahedron, every entry 2
+    ("R99.13", (1, 8, 32, 40, 16, 1), 1, 8),  # girth 4: 32 sites at distance 2, not 56
+    ("R99.13*", (1, 8, 32, 40, 16, 1), 1, 8),
+    ("R101.25", (1, 4, 8, 12, 16, 18, 16, 12, 8, 4, 1), 0, 4),  # the 10 x 10 square torus with double edges
+    ("R2.1", (1, 3, 6, 5, 1), 2, 8),  # the Moebius-Kantor graph, girth 6
+    ("R3.1", (1, 3, 6, 12, 15, 18, 1), 3, 7),  # Klein's quartic, girth 7: the infinite lattice has 18 at distance 4
+    ("R3.1*", (1, 7, 14, 2), 1, 3),
+    ("R146.2", (1, 3, 6, 12, 18, 30, 45, 72, 111, 174, 270, 420, 654, 857, 678, 440, 203, 64, 2), 12, 7),  # the most
 ])
-def test_spheres_of_known_items(label, spheres, agree):
-    """The spheres around site 0, and up to where they agree with the infinite lattice."""
+def test_spheres_of_known_items(label, spheres, agree, around):
+    """The spheres around site 0, up to where they agree with the infinite lattice, and how many different sites
+    are around a vertex."""
     item, problems = _sweep_item(_map(label))
     assert problems == []
-    assert (item.spheres, item.agree) == (spheres, agree)
+    assert (item.spheres, item.agree, item.around) == (spheres, agree, around)
 
 
 def test_hundred_site_8_8_lattices_are_square_tori():
-    """Both {8,8} lattices of 100 sites, R101.25 and R101.26, are the 10 x 10 square torus with every edge doubled."""
+    """Both {8,8} lattices of 100 sites, R101.25 and R101.26, are the 10 x 10 square torus with every edge doubled.
+
+    Each of their 100 vertices has 8 octagons around it, but these are 4 octagons that each touch the vertex twice.
+    """
     torus = _times(nx.grid_2d_graph(10, 10, periodic=True), 2)
     for label in ["R101.25", "R101.26"]:
-        assert nx.is_isomorphic(_multigraph(_map_graph(_map(label)).nbrs), torus)
+        g = _map_graph(_map(label))
+        assert nx.is_isomorphic(_multigraph(g.nbrs), torus)
+        cycles = graph._vertex_cycles(g.nbrs, g.sides)
+        assert len(cycles) == 100 and all(c[:4] == c[4:] and len(set(c)) == 4 for c in cycles)
 
 
 def test_check_lattice_reports_problems():
@@ -1039,6 +1069,18 @@ def test_sweep_item_reports_a_failed_enumeration(monkeypatch):
     assert problems == ["R3.1: [hypertiling] Error: coset enumeration could not finish"]
 
 
+def test_sweep_item_reports_what_building_prints(monkeypatch):
+    map_graph = graph.map_graph
+
+    def chatty(m):
+        print("[hypertiling] Warning: something")
+        return map_graph(m)
+
+    monkeypatch.setattr(graph, "map_graph", chatty)
+    _, problems = _sweep_item(_map("R3.1"))
+    assert problems == ["R3.1: building it printed '[hypertiling] Warning: something'"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("genera", INVARIANT_GENERA, ids=lambda g: f"invariants-genus-{g[0]}-{g[1]}")
 def test_invariant_sweep(genera):
@@ -1054,3 +1096,89 @@ def test_invariant_sweep(genera):
         _log(Path(SWEEP_LOG) / f"invariants_genus_{lo}-{hi}.tsv", items)
     assert len(items) == len(chunk)
     assert not problems, _report(problems)
+
+
+# --- Every lattice is made of p-gons with q of them at each vertex -----------------
+
+
+def test_vertex_cycles_of_a_tetrahedron():
+    """Walking around the 4 vertices of a tetrahedron, from face to face: 3 faces around each."""
+    g = graph.coset_graph(3, 3)
+    assert g.sides == [[0, 2, 1], [3, 4, 0], [5, 3, 1], [4, 5, 2]]
+    assert graph._vertex_cycles(g.nbrs, g.sides) == [[0, 1, 3], [0, 3, 2], [0, 2, 1], [1, 2, 3]]
+
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("p, q, text", [(3, 3, ""), (4, 3, ""), (3, 4, ""), (5, 3, ""), (3, 5, "")]
+                         + [(4, 4, f"(R * S^-1)^{L}") for L in range(1, 7)])  # L = 1, 2 have loops or double edges
+def test_coset_graph_is_a_tiling(p, q, text, dual, capsys):
+    g = graph.coset_graph(p, q, text, dual=dual)
+    assert capsys.readouterr().out == ""
+    sides, around = (q, p) if dual else (p, q)
+    assert graph._tiling_problems(g.nbrs, g.sides, sides, around, len(g.nbrs) * sides // 2) == []
+    assert {len(cycle) for cycle in graph._vertex_cycles(g.nbrs, g.sides)} == {around}
+
+
+@by_item
+def test_map_graph_is_a_tiling(m, capsys):
+    """Every site has p sides and every vertex q sites around it, also in multigraphs, where the edges on the sides
+    tell parallel edges apart.  So there are Order/(2q) vertices, and Euler's formula gives the genus."""
+    g = graph.map_graph(m)
+    assert capsys.readouterr().out == ""
+    assert graph._tiling_problems(g.nbrs, g.sides, m.p, m.q, m.order // 4) == []
+    cycles = graph._vertex_cycles(g.nbrs, g.sides)
+    assert [len(cycle) for cycle in cycles] == [m.q] * (m.order // (2 * m.q))
+    assert len(g.nbrs) - m.order // 4 + len(cycles) == 2 - 2 * m.genus
+    assert sorted(Counter(c for row in g.sides for c in row).values()) == [2] * (m.order // 4)
+
+
+@pytest.mark.parametrize("text, problem", [
+    ("R^2", "4 of the 4 edges are not on two sides, such as edge 0, which is on 4"),  # 2-gons, each run round twice
+    ("S^2", "4 of the 4 vertices have 2 sites around them, not 4"),
+])
+def test_coset_graph_warns_unless_a_tiling(text, problem, capsys):
+    """{4,4} with R or S of order 2 is not a lattice of squares with 4 of them at each vertex."""
+    graph.coset_graph(4, 4, text)
+    assert capsys.readouterr().out == ("[hypertiling] Warning: this lattice is not made of 4-gons with 4 of them at "
+                                       f"each vertex: {problem}.\n")
+
+
+def test_tiling_problems_of_broken_lattices():
+    g = graph.coset_graph(3, 3)
+
+    def problems(nbrs=g.nbrs, sides=g.sides, q=3):
+        return graph._tiling_problems(nbrs, sides, 3, q, 6)
+
+    assert problems() == []
+    assert problems(q=4) == ["4 of the 4 vertices have 3 sites around them, not 4"]
+    assert problems([row + row[:1] for row in g.nbrs], [row + row[:1] for row in g.sides]) == [
+        "not every site has 3 sides"]
+    assert problems(sides=[[6, 2, 1]] + g.sides[1:]) == ["a side has no edge among the 6 edges"]
+    assert problems(sides=[[0, 2, 0]] + g.sides[1:]) == [
+        "2 of the 6 edges are not on two sides, such as edge 0, which is on 3"]
+    assert problems(sides=[[2, 0, 1]] + g.sides[1:]) == [
+        "the two sides of an edge belong to sites that do not list each other across it"]
+    flipped = 1  # site 1 runs the other way round
+    assert problems([row[::-1] if c == flipped else row for c, row in enumerate(g.nbrs)],
+                    [row[::-1] if c == flipped else row for c, row in enumerate(g.sides)]) == [
+        "1 of the 2 vertices have 9 sites around them, not 3"]
+
+
+def test_check_lattice_reports_tiling_problems():
+    m = _map("R3.1")
+    g = _map_graph(m)
+    _, problems, around = _check_lattice(m, g.nbrs, g.table.perms, g.sides)
+    assert (problems, around) == ([], 7)
+    swapped = [[row[1], row[0]] + row[2:] if c == 0 else row for c, row in enumerate(g.sides)]
+    _, problems, around = _check_lattice(m, g.nbrs, g.table.perms, swapped)
+    assert (problems, around) == (["R3.1: the two sides of an edge belong to sites that do not list each other "
+                                   "across it"], 0)
+
+
+@pytest.mark.parametrize("label, kind", [("R3.1", "3-gons with 7"), ("R3.1*", "7-gons with 3")])
+def test_map_graph_warns_unless_a_tiling(label, kind, monkeypatch, capsys):
+    """No map in Conder's list gets the warning, so it is made to here."""
+    monkeypatch.setattr(graph, "_tiling_problems", lambda nbrs, sides, p, q, n_edges: ["something is wrong"])
+    graph.map_graph(_map(label))
+    assert capsys.readouterr().out == (f"[hypertiling] Warning: this lattice is not made of {kind} of them at each "
+                                       f"vertex: something is wrong.\n")

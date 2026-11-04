@@ -41,17 +41,28 @@ borders, so every site has exactly p entries, and the adjacency-matrix
 entry of two neighbours is the number of edges they share (Conder's mF).
 In a one-site lattice, the site borders itself on all p sides and lists
 itself p times: each of its p/2 edges is a loop that borders it twice.
+
+The edges are the cosets of their stabiliser <R * S, R * T>, which spread
+out to the sides of the sites like the neighbours: side k of site 0 is
+e * X^-k.  They tell apart the sides of two sites that share several
+edges.  With them, the builders walk around every vertex of the lattice and
+print a warning unless every site has p sides and every vertex q sites
+around it.  A cycle of sites that winds around a handle of the surface is
+not a vertex, so its length does not matter.  No map in Conder's list gets
+the warning; other relators can.
 """
 
 import operator
+from collections import Counter
 from typing import NamedTuple
 
 import numpy as np
 
-from .. import operators
+from .. import ion, operators
 from . import todd_coxeter, words
 
 R, S, T = 1, 2, 3
+EDGE = [[R, S], [R, T]]  # the stabiliser of the edge e: the half-turn R * S and the reflection R * T, which keeps P
 
 
 class CosetGraph(NamedTuple):
@@ -69,37 +80,129 @@ class CosetGraph(NamedTuple):
         ``table.perms[0][c]``, ``table.perms[1][c]`` and ``table.perms[2][c]``
         are its images under R, S and T.  Each of these permutations maps
         the lattice onto itself.
+    sides : list of list of int
+        ``sides[c][k]`` is the edge on side k of site c, the one that site c
+        shares with ``nbrs[c][k]``, numbered as the cosets of <R * S, R * T>.
+        Every edge is on exactly two sides, so the edges tell apart the
+        sides of two sites that share several edges.
     """
 
     nbrs: list
     table: todd_coxeter.CosetTable
+    sides: list
 
 
-def _neighbour_lists(perms, x, p):
+def _around(perm, first, p):
+    """first, first * x^-1, ..., first * x^-(p - 1), where perm is the permutation of x."""
+    back = [0] * len(perm)  # x^-1
+    for c, d in enumerate(perm):
+        back[d] = c
+    row = [first]
+    for _ in range(p - 1):
+        row.append(back[row[-1]])
+    return row
+
+
+def _neighbour_lists(perms, x, p, edges=None):
     """Neighbour lists of the cosets of <x, T>, where x is R or S and has order p.
 
     perms are the permutations of R, S and T from a coset table with the
-    stabiliser of site 0 as coset 0.
+    stabiliser of site 0 as coset 0.  If edges holds the permutations of R, S
+    and T on the edges, the cosets of EDGE, the edges on the sides of the
+    sites spread out along with the neighbours.  Returns the neighbour lists
+    and the sides (None without edges).
     """
     r, s, _ = perms
-    back = [0] * len(r)  # x^-1
-    for c, d in enumerate(perms[x - 1]):
-        back[d] = c
-    row = [s[r[0]]]  # 0 * R * S, across the first side
-    for _ in range(p - 1):
-        row.append(back[row[-1]])
     nbrs = [None] * len(r)
-    nbrs[0] = row
+    nbrs[0] = _around(perms[x - 1], s[r[0]], p)  # 0 * R * S * x^-k, across side k
+    sides = None
+    if edges is not None:
+        sides = [None] * len(r)
+        sides[0] = _around(edges[x - 1], 0, p)  # e * x^-k, side k
     done = [0]
     for c in done:  # grows while it is read: breadth-first along R and S
-        for g in (r, s):
+        for y in (0, 1):
+            g = perms[y]
             d = g[c]
             if nbrs[d] is None:
                 nbrs[d] = [g[n] for n in nbrs[c]]
+                if sides is not None:
+                    h = edges[y]
+                    sides[d] = [h[e] for e in sides[c]]
                 done.append(d)
     if len(done) != len(r):  # T normalises <R, S>, so this would be a bug, not bad input
         raise RuntimeError(f"[hypertiling] Error: internal error: R and S reach {len(done)} of {len(r)} sites.")
-    return nbrs
+    return nbrs, sides
+
+
+def _other_sides(sides, p):
+    """other[c * p + k] is the other side of the edge on side k of site c; every edge must be on two sides."""
+    edge = np.asarray(sides, dtype=np.int64).ravel()  # side k of site c is at c * p + k
+    pairs = np.argsort(edge, kind="stable").reshape(-1, 2)
+    other = np.empty_like(edge)
+    other[pairs[:, 0]], other[pairs[:, 1]] = pairs[:, 1], pairs[:, 0]
+    return other
+
+
+def _vertex_cycles(nbrs, sides):
+    """The sites around each vertex of a lattice, in cyclic order.
+
+    The walk around a vertex goes from site to site: after crossing an edge
+    from site c into site d, it crosses the side of d just before that edge
+    in the list of d.  sides says which side of d that is, also when c and d
+    share several edges.  Every edge must be on two sides (see
+    _tiling_problems).
+    """
+    p = len(nbrs[0])
+    other = _other_sides(sides, p)
+    step = ((other // p) * p + (other % p - 1) % p).tolist()  # the next side on the walk
+    seen, cycles = [False] * len(step), []
+    for start in range(len(step)):
+        cycle, d = [], start
+        while not seen[d]:
+            seen[d] = True
+            cycle.append(d // p)
+            d = step[d]
+        if cycle:
+            cycles.append(cycle)
+    return cycles
+
+
+def _tiling_problems(nbrs, sides, p, q, n_edges):
+    """What keeps a lattice from being made of p-gons with q of them around each vertex.
+
+    nbrs are the neighbour lists, sides the edges on the sides of the sites,
+    and n_edges the number of edges.  Every site must have p sides, every
+    edge must be on two sides, of sites that list each other across it, and
+    every vertex must have q sites around it (see _vertex_cycles).
+
+    Returns a list with the first problem found, or an empty list.
+    """
+    if any(len(row) != p for row in nbrs) or len(sides) != len(nbrs) or any(len(row) != p for row in sides):
+        return [f"not every site has {p} sides"]
+    edge = np.asarray(sides, dtype=np.int64).ravel()
+    if edge.min() < 0 or edge.max() >= n_edges:
+        return [f"a side has no edge among the {n_edges} edges"]
+    count = np.bincount(edge, minlength=n_edges)
+    bad = np.flatnonzero(count != 2)
+    if len(bad):
+        return [f"{len(bad)} of the {n_edges} edges are not on two sides, such as edge {bad[0]}, which is on "
+                f"{count[bad[0]]}"]
+    if (np.asarray(nbrs, dtype=np.int64).ravel() != _other_sides(sides, p) // p).any():
+        return ["the two sides of an edge belong to sites that do not list each other across it"]
+    lengths = Counter(len(cycle) for cycle in _vertex_cycles(nbrs, sides))
+    wrong = sorted(length for length in lengths if length != q)
+    if wrong:
+        return [f"{sum(lengths[length] for length in wrong)} of the {sum(lengths.values())} vertices have "
+                f"{' or '.join(map(str, wrong))} sites around them, not {q}"]
+    return []
+
+
+def _warn_unless_tiling(nbrs, sides, p, q, n_edges):
+    """Print a warning unless the lattice is made of p-gons with q of them around each vertex."""
+    problems = _tiling_problems(nbrs, sides, p, q, n_edges)
+    if problems:
+        ion.htprint("Warning", f"this lattice is not made of {p}-gons with {q} of them at each vertex: {problems[0]}.")
 
 
 def coset_graph(p, q, relators=(), *, dual=False, max_cosets=todd_coxeter.DEFAULT_MAX_COSETS):
@@ -132,7 +235,9 @@ def coset_graph(p, q, relators=(), *, dual=False, max_cosets=todd_coxeter.DEFAUL
     Returns
     -------
     CosetGraph
-        The neighbour lists and the coset table of the sites.
+        The neighbour lists, the coset table of the sites, and the edges on
+        their sides.  A warning is printed unless every site has p sides
+        and every vertex q sites around it (q sides and p sites for dual).
 
     Raises
     ------
@@ -141,8 +246,8 @@ def coset_graph(p, q, relators=(), *, dual=False, max_cosets=todd_coxeter.DEFAUL
         Conder's syntax or a list of words, if dual is not True or False,
         or if max_cosets is not a positive integer.
     RuntimeError
-        If the coset enumeration gives up, for instance because the group
-        is infinite.
+        If a coset enumeration gives up, for instance because the group is
+        infinite.  max_cosets applies to the sites and to the edges.
 
     Examples
     --------
@@ -162,7 +267,11 @@ def coset_graph(p, q, relators=(), *, dual=False, max_cosets=todd_coxeter.DEFAUL
     relators = list(todd_coxeter._words("relators", relators)) + triangle
     x = S if dual else R
     table = todd_coxeter.enumerate_cosets(relators, [[x], [T]], max_cosets=max_cosets)
-    return CosetGraph(_neighbour_lists(table.perms, x, q if dual else p), table)
+    edges = todd_coxeter.enumerate_cosets(relators, EDGE, max_cosets=max_cosets)
+    sides_per_site, around = (q, p) if dual else (p, q)
+    nbrs, sides = _neighbour_lists(table.perms, x, sides_per_site, edges.perms)
+    _warn_unless_tiling(nbrs, sides, sides_per_site, around, edges.index)
+    return CosetGraph(nbrs, table, sides)
 
 
 def map_graph(m):
@@ -180,11 +289,17 @@ def map_graph(m):
     -------
     CosetGraph
         ``m.sites`` sites, each with ``m.p`` neighbours, counted with
-        multiplicity.
+        multiplicity.  A warning is printed unless every site has m.p sides
+        and every vertex m.q sites around it, which no map in Conder's list
+        gets.
     """
     x = S if m.dual else R
     table = todd_coxeter.enumerate_cosets(todd_coxeter.map_relators(m), [[x], [T]])
-    return CosetGraph(_neighbour_lists(table.perms, x, m.p), table)
+    # Conder's relators define the group on their own, and without the triangle relators this takes half as long
+    edges = todd_coxeter.enumerate_cosets(words.parse_relators(m.relators), EDGE)
+    nbrs, sides = _neighbour_lists(table.perms, x, m.p, edges.perms)
+    _warn_unless_tiling(nbrs, sides, m.p, m.q, edges.index)
+    return CosetGraph(nbrs, table, sides)
 
 
 def adjacency_matrix(nbrs):

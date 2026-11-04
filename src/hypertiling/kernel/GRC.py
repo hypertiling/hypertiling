@@ -35,6 +35,12 @@ class GRC(Graph):
         """
         super().__init__(p, q, n)
 
+        # util.n2polyN, which sizes the layers, reads its arrays at negative indices for odd q and 3 <= n <= (q-1)/2
+        if q % 2 == 1 and 3 <= n <= (q - 1) // 2:
+            ion.htprint("Warning", f"GRC miscounts the cells per layer of a {{{p},{q}}} tiling with {n} layers "
+                                   f"(a bug for odd q and 3 to (q - 1)/2 layers), so the tiling may be wrong or its "
+                                   f"construction may fail. Use at least {(q + 1) // 2} layers, or another kernel.")
+
         self.sector = sector
         self.tiling = tiling
         self.nbrs = nbrs

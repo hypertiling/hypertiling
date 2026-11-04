@@ -1,4 +1,6 @@
 import unittest
+
+import pytest
 from hypertiling.core import HyperbolicTiling, TilingKernels, HyperbolicGraph, GraphKernels
 
 pqs = [
@@ -112,3 +114,26 @@ class TestOperators(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+# GRC_util.n2polyN reads its arrays at negative indices for odd q with 3 <= n <= (q - 1)/2 layers, and GRC warns.
+
+
+@pytest.mark.parametrize("p, q, n", [(3, 7, 3), (5, 11, 3)])
+def test_warns_where_the_layers_are_miscounted(p, q, n, capsys):
+    """With 3 layers and q <= 11 the tiling happens to come out right.  Most other cases read uninitialised memory
+    (np.empty), so that what goes wrong varies from run to run, and they are left out here."""
+    HyperbolicGraph(p, q, n, kernel=GraphKernels.GRC)
+    assert (f"[hypertiling] Warning: GRC miscounts the cells per layer of a {{{p},{q}}} tiling with {n} layers"
+            in capsys.readouterr().out)
+
+
+def test_warns_before_failing(capsys):
+    with pytest.raises(IndexError):  # n2polyN reads lengths[-4] of an array of 3
+        HyperbolicGraph(13, 13, 3, kernel=GraphKernels.GRC)
+    assert "GRC miscounts the cells per layer of a {13,13} tiling with 3 layers" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("p, q, n", [(3, 7, 4), (3, 9, 2), (3, 9, 5), (8, 8, 3), (4, 12, 3), (7, 3, 4)])
+def test_no_warning_where_the_layers_are_counted_right(p, q, n, capsys):
+    HyperbolicGraph(p, q, n, kernel=GraphKernels.GRC)
+    assert "miscounts" not in capsys.readouterr().out
