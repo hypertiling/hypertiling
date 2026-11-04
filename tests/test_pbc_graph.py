@@ -14,19 +14,29 @@ They skip until ``HyperbolicPBCGraph`` exists.  The helpers at the top are teste
 The tests of step 6 at the end check the graph builder ``hypertiling.pbc.graph`` directly, so they run
 already: on groups outside Conder's list (Platonic solids, square tori), on small maps whose graphs are
 known, and on the same items as the tests above.
+
+The tests of step 7 build the lattice of every menu item with ``graph.map_graph`` and check its invariants,
+among them that no sphere around a site has more sites than in the infinite lattice.  The full sweep is slow;
+the fast suite runs it on a sample.
 """
+import os
 import random
 import re
+import time
 from collections import Counter
 from functools import lru_cache
+from pathlib import Path
+from typing import NamedTuple
 
 import networkx as nx
 import numpy as np
 import pytest
 from scipy import sparse
+from scipy.sparse.csgraph import shortest_path
 
 import hypertiling.pbc
-from hypertiling import operators
+from hypertiling import HyperbolicGraph, operators
+from hypertiling.kernel.GRC_util import n2polyN
 from hypertiling.pbc import conder, graph, pbc_menu, todd_coxeter, words
 
 HyperbolicPBCGraph = getattr(hypertiling.pbc, "HyperbolicPBCGraph", None)
@@ -343,7 +353,18 @@ def _map_graph(m):
 
 def _is_rotation(a, b):
     """Whether the list b is a cyclic rotation of the list a."""
-    return len(a) == len(b) and any(a[k:] + a[:k] == b for k in range(len(a)))
+    if len(a) != len(b):
+        return False
+    if not b:
+        return True
+    k = -1
+    while True:  # try only the places where b[0] occurs in a
+        try:
+            k = a.index(b[0], k + 1)
+        except ValueError:
+            return False
+        if a[k:] + a[:k] == b:
+            return True
 
 
 PLATONIC = [(3, 3, nx.tetrahedral_graph), (4, 3, nx.octahedral_graph), (3, 4, nx.cubical_graph),
@@ -606,3 +627,430 @@ def test_neighbour_lists_notice_unreached_sites():
     """R and S reach every site of a map; on a table where they do not, the builder stops."""
     with pytest.raises(RuntimeError, match=r"internal error: R and S reach 1 of 2 sites"):
         graph._neighbour_lists(((0, 1), (0, 1), (1, 0)), graph.R, 3)
+
+
+# --- Step 7: invariant sweep over the whole menu (slow) ------------------------
+
+# The slow sweep builds every menu item, in chunks of genera, so that a failure names a range of genera and a chunk
+# can be rerun on its own, for example with pytest -m slow -k "invariants-genus-2-155".
+INVARIANT_GENERA = [(2, 155), (156, 220), (221, 257), (258, 301)]
+# If set, the slow sweep writes one tab-separated line per menu item to <PBC_SWEEP_LOG>/invariants_genus_<a>-<b>.tsv.
+SWEEP_LOG = os.environ.get("PBC_SWEEP_LOG")
+INVARIANT_SAMPLE, INVARIANT_SEED = 60, 7
+# Where GRC cannot build the layers that test_lattice_spheres_agree_with_grc_for_every_type needs, it builds more
+# layers instead, if they have at most this many cells.
+GRC_BUDGET = 100_000
+
+
+@lru_cache(maxsize=None)
+def _lattice_spheres(p, q, radius):
+    """The number of sites at distance 0, 1, ..., radius from a site of the infinite {p,q} lattice, as a tuple.
+
+    These are the sizes of the layers of hypertiling's GRC kernel: its layer r holds the cells r edge crossings
+    away from the centre cell, so the layers are the spheres around it (BFS over GRC graphs confirms this).  The
+    recurrence is that of hypertiling.kernel.GRC_util.n2polyN, here in Python ints, because n2polyN computes in
+    int32.  n2polyN also reads its arrays at negative indices for odd q with 3 <= n <= (q - 1)/2 layers.  For
+    n = 3 and q <= 11 its result is still right, but otherwise it can be garbage, or n2polyN raises:
+    HyperbolicGraph(3, 9, 4, kernel="GRC") fails with an IndexError.  Those layers lie within distance (q - 3)/2
+    of the centre, where the lattice is a tree, and here they get the sizes of a tree, p * (p - 1)^(r - 1).
+
+    fill[r] counts the sites at distance r that border two sites at distance r - 1, and for odd q ends[r] the ends
+    of the edges between two sites at distance r, like n2polyN's fillers[r] and fillers[r + n].
+    """
+    size = [1, p][:radius + 1] + [0] * (radius - 1)
+    fill, ends = [0] * (radius + 1), [0] * (radius + 1)
+    if q == 3:
+        for r in range(2, radius + 1):
+            size[r] = (p - 4) * size[r - 1] - (size[r - 2] if r > 2 else 0)
+    elif q % 2 == 0:
+        half = q // 2  # the sites around a vertex of site 0 meet again at this distance
+        if half <= radius:
+            fill[half] = p
+        for r in range(2, radius + 1):
+            if r > half:
+                fill[r] = (p - 2) * (size[r - half] - fill[r - half]) + (p - 3) * fill[r - half]
+            size[r] = (p - 1) * size[r - 1] - fill[r] - fill[r - 1]
+    else:
+        half = (q - 1) // 2  # the sites around a vertex of site 0 meet again in an edge at this distance
+        if half <= radius:
+            ends[half] = 2 * p
+        for r in range(2, radius + 1):
+            if r > half:
+                d = r - half
+                fill[r] = ends[d] // 2
+                ends[r] = 2 * ((p - 2) * (size[d] - fill[d] - ends[d]) + (p - 3) * (fill[d] + ends[d]))
+            size[r] = (p - 1) * size[r - 1] - fill[r] - fill[r - 1] - ends[r - 1]
+    return tuple(size)
+
+
+def _grc_works(q, layers):
+    """Whether hypertiling's GRC kernel can be trusted with this many layers of a {p,q} lattice: not for odd q with
+    3 to (q - 1)/2 layers (see _lattice_spheres)."""
+    return q % 2 == 0 or layers <= 2 or layers > (q - 1) // 2
+
+
+def _grc_spheres(p, q, layers):
+    """Sphere sizes around the centre cell of hypertiling's GRC graph of {p,q} with this many layers, by BFS.
+
+    The cells of the outermost layer list only their neighbours inside the graph.  The distances are still those
+    of the infinite lattice, since a shortest path to a cell passes only through cells closer to the centre.
+    """
+    nbrs = HyperbolicGraph(p, q, layers, kernel="GRC").get_nbrs_list()
+    rows = np.repeat(np.arange(len(nbrs)), [len(row) for row in nbrs])
+    cols = np.fromiter((d for row in nbrs for d in row), dtype=np.int64, count=len(rows))
+    A = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(nbrs), len(nbrs)))
+    distances = shortest_path(A, unweighted=True, indices=0)
+    assert np.isfinite(distances).all()
+    return tuple(np.bincount(distances.astype(np.int64)).tolist())
+
+
+def _check_lattice(m, nbrs, perms):
+    """Check the lattice of a menu item against the invariants of step 7.
+
+    nbrs are the neighbour lists of the lattice of m, and perms the permutations of R, S and T on its sites.
+    Returns the number of sites at distance 0, 1, ... from site 0 (empty if the graph is not connected) and a
+    list of problems.  There is none if:
+
+    * there are m.sites sites with p entries each, and the adjacency matrix A is symmetric, every row sums to
+      p, and A sums to Order/2, which is twice the number of edges;
+    * with more than one site, the diagonal of A is zero, every nonzero entry is the multiplicity m, and every
+      site has p/m distinct neighbours; a lattice of one site has A = [[p]] and multiplicity p;
+    * the graph is connected;
+    * P_x A P_x^T = A for the permutations of x = R, S and T.  In the lists, R and S keep the cyclic order of
+      the neighbours and T reverses it, and X (R, or S for a dual) and T fix site 0 and act on its sides as the
+      dihedral group of order 2p: X shifts its list by one place and T reverses it;
+    * no sphere around site 0 has more sites than the sphere of the same radius in the infinite {p,q} lattice.
+    """
+    problems = []
+    n, p, mult = len(nbrs), m.p, m.multiplicity
+
+    def problem(text):
+        problems.append(f"{m.label}: {text}")
+
+    if n != m.sites:
+        problem(f"{n} sites, expected {m.sites}")
+    short = [c for c, row in enumerate(nbrs) if len(row) != p]
+    if short:
+        problem(f"{len(short)} sites do not have {p} entries, such as site {short[0]} with {len(nbrs[short[0]])}")
+    A = graph.adjacency_matrix(nbrs)
+    if (A != A.T).nnz:
+        problem("the matrix is not symmetric")
+    rows = set(np.asarray(A.sum(axis=1)).ravel().tolist())
+    if rows != {p}:
+        problem(f"the rows sum to {sorted(rows)}, expected {p}")
+    if int(A.sum()) != m.order // 2:
+        problem(f"the matrix sums to {int(A.sum())}, expected Order/2 = {m.order // 2}")
+    if n > 1:
+        if A.diagonal().any():
+            problem("a site borders itself")
+        entries = set(A.data.tolist())
+        if entries != {mult}:
+            problem(f"the nonzero entries are {sorted(entries)}, expected only the multiplicity {mult}")
+        distinct = set(np.diff(A.indptr).tolist())
+        if distinct != {p // mult}:
+            problem(f"the sites have {sorted(distinct)} distinct neighbours, expected p/m = {p // mult}")
+    elif A.toarray().tolist() != [[p]] or mult != p:
+        problem(f"the one site has the matrix {A.toarray().tolist()} and multiplicity {mult}, expected [[{p}]] and {p}")
+
+    identity = list(range(n))
+    permutations = all(sorted(perm) == identity for perm in perms)
+    for name, perm in zip("RST", perms):
+        if sorted(perm) != identity:
+            problem(f"{name} does not permute the sites")
+            continue
+        index = np.asarray(perm)
+        if (A[index][:, index] != A).nnz:
+            problem(f"{name} is not an automorphism: P A P^T != A")
+        for c, row in enumerate(nbrs):
+            image = [perm[d] for d in row]
+            if not _is_rotation(image[::-1] if name == "T" else image, nbrs[perm[c]]):
+                problem(f"{name} maps the list of site {c} to a list {'whose reverse' if name == 'T' else 'that'} is "
+                        f"not a rotation of the list of site {perm[c]}")
+                break
+    if permutations:
+        x, t = perms[1] if m.dual else perms[0], perms[2]
+        base = nbrs[0]
+        if not (x[0] == t[0] == 0 and [x[d] for d in base] == base[-1:] + base[:-1]
+                and _is_rotation([t[d] for d in base][::-1], base)):
+            problem(f"{'S' if m.dual else 'R'} and T do not act on the sides of site 0 as the dihedral group of "
+                    f"order {2 * p}")
+
+    distances = shortest_path(A, unweighted=True, indices=0)
+    if not np.isfinite(distances).all():
+        problem("the graph is not connected")
+        return (), problems
+    spheres = tuple(np.bincount(distances.astype(np.int64)).tolist())
+    lattice = _lattice_spheres(p, m.q, len(spheres) - 1)
+    over = [r for r in range(len(spheres)) if spheres[r] > lattice[r]]
+    if over:
+        r = over[0]
+        problem(f"{spheres[r]} sites at distance {r} from site 0, more than the {lattice[r]} of the infinite lattice")
+    return spheres, problems
+
+
+class _Item(NamedTuple):
+    """One menu item of the sweep."""
+
+    label: str
+    p: int
+    q: int
+    sites: int
+    multiplicity: int
+    defined: int  # cosets defined by the enumeration
+    max_live: int  # largest number of cosets alive at once
+    seconds: float  # building the lattice: the coset enumeration and the neighbour lists
+    spheres: tuple  # the number of sites at distance 0, 1, ... from site 0; empty if the graph is not connected
+    lattice: tuple  # the same for the infinite {p,q} lattice, as far as spheres goes
+
+    @property
+    def agree(self):
+        """The largest radius up to which every sphere has as many sites as in the infinite lattice."""
+        r = 0
+        while r + 1 < len(self.spheres) and self.spheres[r + 1] == self.lattice[r + 1]:
+            r += 1
+        return r
+
+
+def _sweep_item(m):
+    """Build the lattice of a menu item with graph.map_graph and check it; returns an _Item and a list of problems."""
+    start = time.perf_counter()
+    try:
+        g = graph.map_graph(m)
+    except RuntimeError as error:
+        return _Item(m.label, m.p, m.q, 0, m.multiplicity, 0, 0, time.perf_counter() - start, (), ()), \
+            [f"{m.label}: {error}"]
+    seconds = time.perf_counter() - start
+    spheres, problems = _check_lattice(m, g.nbrs, g.table.perms)
+    lattice = _lattice_spheres(m.p, m.q, len(spheres) - 1) if spheres else ()
+    return _Item(m.label, m.p, m.q, len(g.nbrs), m.multiplicity, g.table.defined, g.table.max_live, seconds, spheres,
+                 lattice), problems
+
+
+def _menu_items(lo=2, hi=301):
+    """The menu items of genus lo to hi, listed maps and duals, by type and in menu order."""
+    return [m for _, maps in sorted(conder._index().items()) for m in maps if lo <= m.genus <= hi]
+
+
+def _report(problems):
+    return f"{len(problems)} problems:\n" + "\n".join(problems[:20])
+
+
+def _log(path, items):
+    """Write the items of the sweep to a tab-separated file, one line each."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        f.write("\t".join(_Item._fields + ("agree",)) + "\n")
+        for item in items:
+            f.write("\t".join(",".join(map(str, v)) if isinstance(v, tuple) else f"{v:.6f}" if isinstance(v, float)
+                              else str(v) for v in (*item, item.agree)) + "\n")
+
+
+def test_lattice_spheres_of_8_8():
+    """1, 8, 56 and 392 sites, then 2,736: the 8 sites around a vertex of site 0 meet again at distance 4."""
+    assert _lattice_spheres(8, 8, 5) == (1, 8, 56, 392, 8 * 7**3 - 8, 19096)
+    assert _lattice_spheres(8, 8, 0) == (1,) and _lattice_spheres(8, 8, 1) == (1, 8)
+
+
+@pytest.mark.parametrize("p, q", [(4, 4), (3, 6), (6, 3)])
+def test_lattice_spheres_of_flat_lattices(p, q):
+    """The recurrence holds for the flat lattices too, which have p * r sites at distance r."""
+    assert _lattice_spheres(p, q, 40) == (1,) + tuple(p * r for r in range(1, 41))
+
+
+@pytest.mark.parametrize("p, q", [(3, 7), (3, 8), (4, 5), (5, 4), (7, 7), (8, 8), (3, 13), (4, 11), (10, 14), (60, 61)])
+def test_lattice_spheres_are_a_tree_up_to_the_first_cycle(p, q):
+    """The shortest cycles of the lattice are the q sites around a vertex.  Until they close, the spheres are those
+    of a tree, p * (p - 1)^(r - 1).  For even q, the p cycles through site 0 close at distance q/2, which then has p
+    sites fewer.  For odd q, they close with an edge between two sites at distance (q - 1)/2, and each of its 2p
+    ends borders one site fewer further out."""
+    half = q // 2
+    spheres = _lattice_spheres(p, q, half + 1)
+    tree = (1,) + tuple(p * (p - 1) ** (r - 1) for r in range(1, half + 2))
+    if q % 2 == 0:
+        assert spheres[:half] == tree[:half]
+        assert spheres[half] == tree[half] - p
+    else:
+        assert spheres[:half + 1] == tree[:half + 1]
+        assert spheres[half + 1] == (p - 1) * spheres[half] - 2 * p
+
+
+def test_lattice_spheres_q3():
+    """For q = 3 the neighbours of site 0 border each other, and the p sites at the far ends of these edges border
+    two of them: p * (p - 4) sites at distance 2, 21 for {7,3}."""
+    assert [_lattice_spheres(p, 3, 2) for p in (7, 8, 12)] == [(1, 7, 21), (1, 8, 32), (1, 12, 96)]
+
+
+def test_lattice_spheres_agree_with_n2polyN():
+    """hypertiling's n2polyN gives the same numbers wherever it works: from 2 layers on, not for odd q with 3 to
+    (q - 1)/2 layers, and well within int32."""
+    checked = 0
+    for p in range(3, 13):
+        for q in range(3, 17):
+            if (p - 2) * (q - 2) <= 4:
+                continue
+            for layers in range(2, 11):
+                expected = _lattice_spheres(p, q, layers - 1)
+                if expected[-1] < 10**7 and _grc_works(q, layers):
+                    assert tuple(n2polyN(p, q, layers).tolist()) == expected, (p, q, layers)
+                    checked += 1
+    assert checked == 884
+
+
+@pytest.mark.parametrize("p, q, layers", [(8, 8, 5), (3, 7, 14), (7, 3, 7), (3, 8, 12), (8, 3, 6), (4, 5, 8),
+                                          (5, 4, 7), (5, 5, 6), (3, 9, 11), (9, 3, 5), (7, 7, 4), (3, 13, 9),
+                                          (60, 60, 3)])
+def test_lattice_spheres_agree_with_grc(p, q, layers):
+    """BFS around the centre cell of a GRC graph gives the same sphere sizes."""
+    assert _grc_spheres(p, q, layers) == _lattice_spheres(p, q, layers - 1)
+
+
+@pytest.mark.slow
+def test_lattice_spheres_agree_with_grc_for_every_type():
+    """For every type in the menu, BFS over a GRC graph gives the sphere sizes of _lattice_spheres.
+
+    The graph reaches out to the first sphere with at least as many sites as the largest lattice of the type has
+    besides site 0.  From there on, the spheres of the infinite lattice keep growing (asserted ten steps further), so
+    no lattice of the type can have more sites on a sphere than the infinite lattice.  Where GRC cannot be trusted
+    with that many layers (odd q, see _lattice_spheres), the spheres needed lie within distance (q - 3)/2, where the
+    lattice is a tree, and GRC builds (q + 1)/2 layers instead if these have at most GRC_BUDGET cells, or else 2.
+    """
+    counts, problems = Counter(), []
+    for (p, q), maps in sorted(conder._index().items()):
+        others = max(m.sites for m in maps) - 1
+        radius = 1
+        while _lattice_spheres(p, q, radius)[-1] < others:
+            radius += 1
+        further = _lattice_spheres(p, q, radius + 10)
+        assert all(a < b for a, b in zip(further[1:], further[2:])), (p, q)
+        layers = radius + 1
+        if _grc_works(q, layers):
+            counts["needed layers"] += 1
+        else:
+            half = (q - 1) // 2
+            assert radius < half
+            if sum(_lattice_spheres(p, q, half)) <= GRC_BUDGET:
+                layers = half + 1
+                counts["more layers"] += 1
+            else:
+                layers = 2
+                counts["2 layers"] += 1
+        if _grc_spheres(p, q, layers) != _lattice_spheres(p, q, layers - 1):
+            problems.append(f"{{{p},{q}}} with {layers} layers")
+    assert not problems, _report(problems)
+    assert counts == {"needed layers": 6519, "more layers": 23, "2 layers": 404}
+
+
+def test_invariant_chunks_cover_every_genus():
+    genera = [g for lo, hi in INVARIANT_GENERA for g in range(lo, hi + 1)]
+    assert genera == list(range(2, 302))
+    assert sum(len(_menu_items(lo, hi)) for lo, hi in INVARIANT_GENERA) == len(_menu_items()) == 29_246
+
+
+def test_invariant_subset():
+    """The checks of the slow sweep on the fixed items and a random sample of the menu."""
+    sample = [_map(label) for label in FIXED] + random.Random(INVARIANT_SEED).sample(_menu_items(), INVARIANT_SAMPLE)
+    problems = []
+    for m in sample:
+        item, item_problems = _sweep_item(m)
+        assert item.sites == m.sites == sum(item.spheres)
+        assert item.lattice == _lattice_spheres(m.p, m.q, len(item.spheres) - 1)
+        problems += item_problems
+    assert any(m.dual for m in sample) and any(not m.dual for m in sample)
+    assert any(m.multiplicity == 1 for m in sample) and any(m.multiplicity > 1 for m in sample)
+    assert not problems, _report(problems)
+
+
+@pytest.mark.parametrize("label, spheres, agree", [
+    ("R2.6", (1,), 0),  # one site
+    ("R3.10", (1, 1), 0),  # two sites that share all 8 edges
+    ("R5.12", (1, 2, 1), 0),  # a 4-cycle, every entry 4
+    ("R2.1*", (1, 4, 1), 0),  # an octahedron, every entry 2
+    ("R99.13", (1, 8, 32, 40, 16, 1), 1),  # girth 4: 32 sites at distance 2, not 56
+    ("R99.13*", (1, 8, 32, 40, 16, 1), 1),
+    ("R101.25", (1, 4, 8, 12, 16, 18, 16, 12, 8, 4, 1), 0),  # the 10 x 10 square torus with double edges
+    ("R2.1", (1, 3, 6, 5, 1), 2),  # the Moebius-Kantor graph, girth 6
+    ("R3.1", (1, 3, 6, 12, 15, 18, 1), 3),  # Klein's quartic, girth 7: the infinite lattice has 18 at distance 4
+    ("R3.1*", (1, 7, 14, 2), 1),
+    ("R146.2", (1, 3, 6, 12, 18, 30, 45, 72, 111, 174, 270, 420, 654, 857, 678, 440, 203, 64, 2), 12),  # the most
+])
+def test_spheres_of_known_items(label, spheres, agree):
+    """The spheres around site 0, and up to where they agree with the infinite lattice."""
+    item, problems = _sweep_item(_map(label))
+    assert problems == []
+    assert (item.spheres, item.agree) == (spheres, agree)
+
+
+def test_hundred_site_8_8_lattices_are_square_tori():
+    """Both {8,8} lattices of 100 sites, R101.25 and R101.26, are the 10 x 10 square torus with every edge doubled."""
+    torus = _times(nx.grid_2d_graph(10, 10, periodic=True), 2)
+    for label in ["R101.25", "R101.26"]:
+        assert nx.is_isomorphic(_multigraph(_map_graph(_map(label)).nbrs), torus)
+
+
+def test_check_lattice_reports_problems():
+    """_check_lattice finds nothing wrong with Klein's quartic, but notices each kind of broken lattice."""
+    m = _map("R3.1")
+    good = _map_graph(m)
+
+    def problems(m=m, nbrs=good.nbrs, perms=good.table.perms):
+        return _check_lattice(m, [list(row) for row in nbrs], perms)[1]
+
+    def changed(site, row):
+        return [row if c == site else nbrs for c, nbrs in enumerate(good.nbrs)]
+
+    assert problems() == []
+    assert problems(m._replace(q=6)) == ["R3.1: 12 sites at distance 3 from site 0, more than the 9 of the "
+                                         "infinite lattice"]  # {3,6} is flat
+    assert problems(m._replace(mF=3)) == ["R3.1: the nonzero entries are [1], expected only the multiplicity 3",
+                                          "R3.1: the sites have [3] distinct neighbours, expected p/m = 1"]
+    assert problems(m._replace(order=2 * m.order)) == ["R3.1: 56 sites, expected 112",
+                                                       "R3.1: the matrix sums to 168, expected Order/2 = 336"]
+    assert problems(m._replace(dual=True)) == ["R3.1: S and T do not act on the sides of site 0 as the dihedral "
+                                               "group of order 6"]
+    reversed_ = problems(nbrs=changed(5, good.nbrs[5][::-1]))  # the same matrix
+    assert reversed_ and all("is not a rotation" in problem for problem in reversed_)
+    other = next(c for c in range(1, 56) if c not in good.nbrs[0])
+    assert "R3.1: the matrix is not symmetric" in problems(nbrs=changed(0, [other] + good.nbrs[0][1:]))
+    assert problems(nbrs=changed(3, good.nbrs[3] + good.nbrs[3][:1]))[:4] == [
+        "R3.1: 1 sites do not have 3 entries, such as site 3 with 4", "R3.1: the matrix is not symmetric",
+        "R3.1: the rows sum to [3, 4], expected 3", "R3.1: the matrix sums to 169, expected Order/2 = 168"]
+    r, s, t = good.table.perms
+    swapped = (t[1], t[0]) + t[2:]  # T followed by swapping the images of sites 0 and 1
+    assert "R3.1: T is not an automorphism: P A P^T != A" in problems(perms=(r, s, swapped))
+    assert "R3.1: R does not permute the sites" in problems(perms=((0,) + r[:-1], s, t))
+    # two sites, each with a loop: A = [[2, 1], [1, 2]]
+    loops = problems(m._replace(order=12), [[0, 0, 1], [1, 1, 0]], ((0, 1),) * 3)
+    assert loops[:3] == ["R3.1: a site borders itself", "R3.1: the nonzero entries are [1, 2], expected only the "
+                         "multiplicity 1", "R3.1: the sites have [2] distinct neighbours, expected p/m = 3"]
+    two_tetrahedra = K4 + [[d + 4 for d in row] for row in K4]
+    assert "R3.1: the graph is not connected" in problems(m._replace(order=48), two_tetrahedra, (tuple(range(8)),) * 3)
+    one = _map("R2.6")
+    assert problems(one._replace(mF=4), [[0] * 8], ((0,),) * 3) == [
+        "R2.6: the one site has the matrix [[8]] and multiplicity 4, expected [[8]] and 8"]
+
+
+def test_sweep_item_reports_a_failed_enumeration(monkeypatch):
+    def give_up(m):
+        raise RuntimeError("[hypertiling] Error: coset enumeration could not finish")
+
+    monkeypatch.setattr(graph, "map_graph", give_up)
+    item, problems = _sweep_item(_map("R3.1"))
+    assert (item.label, item.sites, item.spheres, item.lattice) == ("R3.1", 0, (), ())
+    assert problems == ["R3.1: [hypertiling] Error: coset enumeration could not finish"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("genera", INVARIANT_GENERA, ids=lambda g: f"invariants-genus-{g[0]}-{g[1]}")
+def test_invariant_sweep(genera):
+    """Every menu item of these genera, listed map or dual, passes the checks of _check_lattice."""
+    lo, hi = genera
+    chunk = _menu_items(lo, hi)
+    items, problems = [], []
+    for m in chunk:
+        item, item_problems = _sweep_item(m)
+        items.append(item)
+        problems += item_problems
+    if SWEEP_LOG:
+        _log(Path(SWEEP_LOG) / f"invariants_genus_{lo}-{hi}.tsv", items)
+    assert len(items) == len(chunk)
+    assert not problems, _report(problems)
