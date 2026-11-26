@@ -1,0 +1,239 @@
+# 3D plots of PBC graphs on their genus-g surface: feasibility and plan
+
+Status: plan only, nothing implemented. Scope: simple lattices (`pbc_menu(p, q, simple=True)`),
+genus 1 to about 10.
+
+## 1. What `hypertiling.pbc` already provides
+
+`HyperbolicPBCGraph(p, q, label).lattice` is a `CosetGraph` (`src/hypertiling/pbc/graph.py:68`) with
+
+* `nbrs[c]`: the p neighbours of site c **in cyclic order, all sites in the same sense**;
+* `sides[c][k]`: the id of the edge on side k (the one shared with `nbrs[c][k]`), each edge on two sides.
+
+This is a *rotation system*. It fixes not just the graph but a cellular embedding of it in a closed
+orientable surface. The faces of that embedding are the vertex cycles of `_vertex_cycles`
+(`graph.py:147`), each of length q, and n − np/2 + np/q = 2 − 2g with g = `HyperbolicPBCGraph.map.genus`.
+In other words, the drawn graph is the 1-skeleton of the dual of the regular map. The surface and the
+embedding are therefore already determined by our output: nothing has to be searched for, and the genus
+does not have to be computed.
+
+The simple lattices are exactly the ones with `simple=True` (multiplicity 1). They have no multi-edges and
+no loops: loops occur only in one-site lattices, whose multiplicity is p. (In our adjacency matrix a loop
+counts 2 on the diagonal, not 1.)
+
+Census (stdlib count over the shipped table): 6,942 simple lattices, but only about 80 of genus ≤ 10:
+
+| genus | simple lattices | sites |
+|---|---|---|
+| 2 | 1 (R2.1, {3,8}) | 16 |
+| 3 | 7 | 8 – 56 |
+| 4 – 5 | 16 | 12 – 64 |
+| 6 – 10 | 56 | 10 – 168 |
+| 11 – 20 | 90 | 14 – 364 |
+| 21 – 301 | 6,772 | up to 4,096 |
+
+No simple lattice has a single map vertex. This keeps the mesh of §4.1 free of degenerate triangles.
+
+## 2. Obstructions
+
+| Issue | Verdict |
+|---|---|
+| **Topology** | **None.** Every closed orientable surface embeds in R³, and the rotation system defines the embedding of the graph on it. |
+| **Metric** | Distortion is unavoidable. Intrinsically, every site is the centre of a regular hyperbolic p-gon. A closed surface in R³ always has a point of positive Gaussian curvature (the point farthest from the origin), so no smooth isometric picture exists. Tiles will be stretched, most of all at the handles, where the total curvature −4π(g−1) has to go. The picture shows topology, not geometry. |
+| **Symmetry** | Mostly invisible. The lattice has np rotations (168 for the Klein quartic R3.1\*), but a 3D picture can show at most a finite rotation group of R³ (cyclic, dihedral, A4, S4, A5; order ≤ 60). Symmetric renderings of regular maps were research work (van Wijk 2009/2014, Séquin 2010), and some maps resisted. Not attempted here. |
+| **Straight edges / flat faces** | Avoid. Sites as points with straight edges and flat faces would be a polyhedral realisation. Some triangulations have none: none of the 59 12-vertex triangulations of genus 6 does (Schewe 2010), and there are genus-5 examples too. For {p,3} lattices our embedding *is* a triangulation. Even where a realisation exists, finding one is a hard nonconvex search. ⇒ Draw curved edges on a smooth surface. |
+| **Generic graph layouts** | Useless. Spring or spectral layouts in 3D ignore the rotation system and produce no surface. The low Laplacian eigenspaces of these vertex-transitive graphs are degenerate, so spectral layouts are not even well defined. |
+| **Readability** | Real but soft. Up to genus ≈ 10 and a few hundred sites the picture is readable with interactive rotation. Beyond that it is clutter. |
+| **Rendering** | mplot3d depth-sorts whole artists, not pixels, so lines on a surface wrongly show through or vanish. Use plotly (WebGL z-buffer) as an optional dependency; keep matplotlib as a static fallback with a translucent surface. |
+| **Non-uniqueness** | Any two drawings differ by a homeomorphism of Σ_g (Dehn twists etc.). Different choices of handles give different-looking but equally correct pictures. Make the construction deterministic and prefer short handles. |
+
+## 3. Method
+
+Realise Σ_g as a **sphere with g handles**:
+
+```
+CosetGraph ─► flag mesh (closed, genus g) ─► g disjoint meridians γ_i ─cut─► S = sphere with 2g holes
+           ─► chain of 2g−1 paths between the holes ─cut─► disk D
+D ─Floater─► unit disk ◄─Floater─ D_ref  (the same cut of a fixed reference sphere with 2g round holes)
+           ─► 3D: sphere part through D_ref, plus one tube (handle) per γ_i
+```
+
+Why this route:
+
+* Every step is plain combinatorics, plus sparse linear algebra (numpy/scipy) for the two disk maps.
+* Floater's theorem (positive weights, strictly convex boundary ⇒ bijective) makes the result a
+  certified embedding, not a heuristic.
+* No canonical polygonal schema is needed (Lazarus et al. 2001), which is the fiddly part of the
+  textbook "4g-gon → g-torus" route.
+
+## 4. Steps
+
+### 4.1 Flag mesh (from `nbrs`, `sides`)
+
+* Sides s = c·p + k. `other = _other_sides(sides, p)` and `step = (other//p)*p + (other%p − 1) % p`, as in
+  `_vertex_cycles`. Each orbit of `step` is one map vertex. The orbit of s is the corner between sides k and
+  k+1 of site c: neighbouring lists run in the same sense, so a shared edge is traversed in opposite
+  directions. Call it `corner[s]`.
+* Mesh vertices: sites `0..n−1`, edge midpoints `n+e`, map vertices `n+E+v` (E = np/2, V = np/q).
+* Two triangles per side, consistently oriented: `(c, corner[c,k−1], n+e)` and `(c, n+e, corner[c,k])`
+  with e = `sides[c][k]`. That gives 2np = |G| triangles and χ = n − E + V.
+* The triangles are distinct, but the edge (c, v) can be doubled when site c occurs twice around vertex v.
+  Refine r times by 1-to-4 subdivision (default r = 2). This also leaves room for the cuts below. Assert
+  that the refined mesh is simplicial and a manifold.
+* Graph polylines: graph edge e (sites c and d) is the mesh path c → … → mid(e) → … → d, with 2·2^r segments.
+* Intrinsic lengths (for weights): every flag triangle is the hyperbolic (π/p, π/2, π/q) triangle, so
+  cosh|cm| = cos(π/q)/sin(π/p), cosh|mv| = cos(π/p)/sin(π/q) and cosh|cv| = cot(π/p)·cot(π/q).
+
+### 4.2 Homology (tree–cotree, Eppstein 2003)
+
+* Take a BFS tree T of the mesh and a spanning tree C of the dual graph that uses no edge of T. The leftover
+  edges L number exactly 2g (assert).
+* For each ℓ_j ∈ L, the dual loop δ_j is ℓ_j* plus its cotree path. Give every edge a bitmask `mask[e]`:
+  bit j is set when δ_j crosses e. The Z2 homology class of a closed walk is the XOR of the masks of its
+  edges.
+* Sanity check: the 2g fundamental cycles have an intersection form of GF(2) rank 2g. Move `gf2_rank` from
+  `examples/pbc_demo.py` into the module.
+
+### 4.3 Meridians
+
+For i = 1..g, greedily:
+
+* Search graph H: the mesh minus the graph-polyline edges, minus the sites, minus γ_1..γ_{i−1} and their
+  1-rings.
+* For a few BFS roots, take the fundamental cycles of the non-tree edges of H. Keep those whose class is
+  outside span(γ_1..γ_{i−1}) (GF(2) elimination) and pick the shortest by intrinsic length.
+
+Disjoint simple closed curves with independent Z2 classes do not separate the surface, so the cut gives a
+sphere with 2g holes. Sites stay off the handles, and graph edges cross the meridians transversally at
+polyline vertices. If no candidate is found (mesh too coarse), refine once more and restart.
+
+### 4.4 Cuts → disk
+
+* Duplicate each γ_i into a left and a right copy (A_i, B_i) by splitting the triangle fans at its vertices.
+  Assert that S is connected, χ(S) = 2 − 2g, and S has 2g boundary loops.
+* Chain: shortest paths in S from A_1 to B_1, B_1 to A_2, …, A_g to B_g. Each path avoids the other holes
+  and the earlier paths with their 1-rings, and enters and leaves a hole at distinct vertices. Cut along
+  each path to get D. Assert χ(D) = 1 and one boundary loop.
+* Record D's boundary as an ordered list of labelled segments (hole arc or chain side), with the arc-length
+  fraction of every vertex. Choose the pair order and A vs B greedily, to keep the chain short.
+
+### 4.5 Reference surface (depends only on g; cache it)
+
+* Unit sphere with 2g round holes of angular radius ρ on the equator, A_i next to B_i. The chain runs
+  along the equator from A_1 to B_g.
+* Handle i is a tube arching outward from A_i to B_i.
+* Mesh of the holed sphere: sample points densely on the chain and the hole circles, with Fibonacci points
+  elsewhere at a margin. `scipy.spatial.ConvexHull` of these points is the spherical Delaunay triangulation.
+  Drop the triangles inside the holes and cut along the chain to get D_ref, with the same segment labels
+  as D.
+* Up to g ≈ 8 the holes fit on the equator comfortably; beyond that, use several rows (milestone 7).
+* Shape: each arch lies in the equatorial plane, so every handle's opening faces up (along z). The
+  surface looks like a ball with a ring of g ear-loops around its waist. All sites sit on the ball, and
+  only edges that cross a meridian run over a handle. Any injective reshaping keeps the drawing valid:
+  flattening z, wider or shorter handles, and so on. Squashed far enough, it becomes a pancake with g
+  holes in a ring. A row-of-tori "pretzel" would need a different reference surface (§4.5 only).
+
+### 4.6 Disk maps and composition
+
+* Give each boundary segment the same interval of the unit circle for D and D_ref (proportional to the
+  lengths in D_ref). Place boundary vertices by arc-length fraction. Both sides of a chain path then
+  land on the same 3D point.
+* Solve the Floater system (`scipy.sparse.linalg.spsolve`) with positive mean-value weights: from intrinsic
+  lengths for D and from 3D geometry for D_ref. Certificate: every triangle area in the disk is > 0, for
+  both disks.
+* Composition: build `matplotlib.tri.TrapezoidMapTriFinder` on D_ref's disk triangulation. Interpolate 3D
+  positions barycentrically and normalise onto the sphere. Hole arcs map to exact circle angles.
+* If D comes out mirrored relative to D_ref, reflect one of the two disks. This is harmless: Conder's maps
+  are reflexible, so the mirror image is the same lattice.
+
+### 4.7 Handles
+
+* Each γ_i has become the cap circles A_i and B_i, with angles θ_A(x) and θ_B(x) for every vertex x on γ_i.
+  Put γ_i back as an annulus: a tube T_i(t, θ) with a circular cross-section, swept along an outward arch
+  with a rotation-minimising frame, matching the cap circles at t = 0 and t = 1.
+* A graph polyline through x runs along the tube on θ(t) = (1−t)·θ_A(x) + t·θ̃_B(x). Here θ̃_B is the lift of
+  the circle map θ_A ↦ θ_B with the least total twist. Assert that this map is orientation-preserving; the
+  interpolation is then injective at every t, so curves on a tube never cross.
+
+### 4.8 Rendering
+
+* Surface: plotly `Mesh3d`, made of the mapped mesh on the sphere part and T_i on the tubes. Optionally
+  colour it by site, since every refined flag triangle knows its site, which shows the p-gon tiles. On a
+  tube, colour t < ½ by the A-side tile and t > ½ by the B-side tile.
+* Graph: `Scatter3d` lines for the edges (densified in the disk, projected onto the analytic surface and
+  lifted by ε along the normal) and markers for the sites, coloured by a user array such as an eigenvector
+  or a spin configuration. `fig.write_html(...)` gives an interactive file.
+* matplotlib fallback: `Poly3DCollection` and `Line3DCollection` for static images.
+* By-product: `plot_net` draws D in the unit disk with colour-coded boundary segments, a 2D net of the
+  cut-open surface.
+
+## 5. Code layout and API
+
+* `src/hypertiling/pbc/surface.py` (numpy/scipy only): `flag_mesh`, `refine`, `tree_cotree`, `meridians`,
+  `cut`, `chain`, `reference_surface(g)`, `floater`, and the entry point
+  `embed(lattice, genus, *, refine=2, seed=0) -> SurfaceEmbedding`. `embed` also accepts a
+  `HyperbolicPBCGraph`.
+* `SurfaceEmbedding` (NamedTuple): `site_xyz (n,3)`, `edges` [(c, d, polyline xyz)], `surface` (vertices,
+  triangles, site of each triangle), `tubes`, `meridians` (for overlays), `net` (disk coordinates and
+  boundary labels), `genus`.
+* `src/hypertiling/pbc/plot3d.py`: `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True,
+  backend="plotly")` and `plot_net(emb)`.
+* `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`.
+* `pyproject.toml`: add an optional extra `plot3d = ["plotly"]`. Import plotly lazily, with a clear error
+  when it is missing.
+* Entry check: raise `ValueError` for multiplicity > 1 and for one-site lattices (the scope here). The
+  pipeline would also handle multi-edges after refinement, so this restriction can be lifted later.
+
+## 6. Tests (`tests/test_pbc_surface.py`; slow sweep over all simple items of genus ≤ 10 marked `slow`)
+
+* Fixtures: `coset_graph(4, 4, "(R * S^-1)^L")` square tori (g = 1), plus R2.1, R3.1\*, R3.1, R3.5 and R4.2,
+  including at least one dual and one self-dual item.
+* Flag mesh: χ = 2 − 2g; every vertex link is one cycle; every undirected edge is used once in each
+  direction; the mesh is simplicial after `refine`.
+* Homology: 2g leftover edges; intersection form of rank 2g.
+* Meridians: pairwise disjoint, off the sites, Z2-independent. Topology: S connected with χ = 2 − 2g and 2g
+  boundaries; D with χ = 1 and one boundary.
+* Floater: all disk-triangle areas > 0, for D and D_ref.
+* End-to-end, **the drawing realises the rotation system**. At every site, sorting the tangent directions
+  of its p edge curves by angle in the tangent plane must reproduce `nbrs[c]`, up to one global reversal.
+  Also, edge curves are pairwise disjoint except at shared sites (sampled minimum distances).
+* Determinism: the same seed gives the same coordinates.
+
+## 7. Milestones
+
+0. Environment: done. `~/venvs/hyper-venv` has the editable install with numpy, scipy, networkx,
+   matplotlib and plotly 7.2.0. Still declare the `plot3d` extra (§5) for other users.
+1. Flag mesh, refinement and polylines; tests on tori and menu items.
+2. Tree–cotree and meridians.
+3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net).
+4. Reference surface, Floater maps and composition → the sphere part with holes.
+5. Handles and the curves on them; the end-to-end rotation-system test.
+6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2).
+7. Polish: flip-checked tangential relaxation for even site spacing, several rows of holes for g > 8,
+   colour options.
+
+## 8. Risks and fallbacks
+
+* **Uneven spacing** (Tutte/Floater crowding): use mean-value weights from intrinsic lengths, tune the
+  boundary intervals, then relax in milestone 7. This affects looks, not correctness.
+* **Cut search fails on a coarse mesh:** refine and retry (bounded number of times), then fail with a
+  clear message.
+* **Handle twist:** short meridians and the least-twist lift keep it small. An edge may still wind once
+  around a handle, and then that is simply its topology.
+* **Large genus:** the equator gets crowded, which a multi-row layout fixes. Beyond g ≈ 10–15 or a few
+  hundred sites the picture is unreadable anyway.
+* **Symmetry:** not a goal. See van Wijk for what that takes.
+
+## 9. Later
+
+Multigraphs and one-site lattices (lift the entry check), symmetric layouts, animations, overlays of site
+data (wave functions, spins).
+
+## References
+
+* J. J. van Wijk, *Symmetric tiling of closed surfaces: visualization of regular maps*, ACM TOG 28(3) (SIGGRAPH 2009); *Visualization of regular maps: the chase continues*, IEEE TVCG 20(12) (2014). https://www.win.tue.nl/~vanwijk/regularmaps/
+* C. H. Séquin, *My search for symmetrical embeddings of regular maps*, Bridges 2010.
+* L. Schewe, *Nonrealizable minimal vertex triangulations of surfaces*, Discrete Comput. Geom. 43 (2010) 289–302.
+* D. Eppstein, *Dynamic generators of topologically embedded graphs*, SODA 2003 (tree–cotree decomposition).
+* M. S. Floater, *Parametrization and smooth approximation of surface triangulations*, CAGD 14 (1997).
+* F. Lazarus, M. Pocchiola, G. Vegter, A. Verroust, *Computing a canonical polygonal schema of an orientable triangulated surface*, SoCG 2001.

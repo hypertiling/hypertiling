@@ -9,7 +9,7 @@ each lattice vertex.  The tests assume:
 * building a graph that has more than one edge between some pair of sites prints a Warning (``htprint``)
   that names the "multiplicity", on every construction, cached or not.
 
-They skip until ``HyperbolicPBCGraph`` exists.  The helpers at the top are tested on their own.
+The helpers at the top are tested on their own.
 
 The tests of step 6 at the end check the graph builder ``hypertiling.pbc.graph`` directly, so they run
 already: on groups outside Conder's list (Platonic solids, square tori), on small maps whose graphs are
@@ -37,13 +37,9 @@ import pytest
 from scipy import sparse
 from scipy.sparse.csgraph import shortest_path
 
-import hypertiling.pbc
 from hypertiling import HyperbolicGraph, operators
 from hypertiling.kernel.GRC_util import n2polyN
-from hypertiling.pbc import conder, graph, pbc_menu, todd_coxeter, words
-
-HyperbolicPBCGraph = getattr(hypertiling.pbc, "HyperbolicPBCGraph", None)
-needs_graph = pytest.mark.skipif(HyperbolicPBCGraph is None, reason="HyperbolicPBCGraph is not implemented yet")
+from hypertiling.pbc import HyperbolicPBCGraph, conder, graph, pbc_menu, todd_coxeter, words
 
 
 # --- helpers ------------------------------------------------------------------
@@ -220,7 +216,6 @@ def test_items_cover_simple_graphs_and_multigraphs():
 # --- 1. genus from the Euler characteristic ----------------------------------
 
 
-@needs_graph
 @by_item
 def test_genus_from_euler_characteristic(m):
     """V - E + F = 2 - 2g gives Conder's genus, and p*sites = 2E = q*(faces of the graph).
@@ -250,7 +245,6 @@ def test_genus_from_euler_characteristic(m):
 # --- 2. coordination number of every site ------------------------------------
 
 
-@needs_graph
 @by_item
 def test_every_site_has_coordination_number_p(m):
     _, nbrs, A = _built(m)
@@ -267,7 +261,6 @@ def test_every_site_has_coordination_number_p(m):
 # --- 3. number of sites ------------------------------------------------------
 
 
-@needs_graph
 @by_item
 def test_number_of_sites(m):
     g, nbrs, A = _built(m)
@@ -280,7 +273,6 @@ def test_number_of_sites(m):
 # --- the matrix and the lists describe the same graph ------------------------
 
 
-@needs_graph
 @by_item
 def test_adjacency_matrix_is_made_from_the_neighbour_lists(m):
     _, nbrs, A = _built(m)
@@ -293,7 +285,6 @@ def test_adjacency_matrix_is_made_from_the_neighbour_lists(m):
 # --- edge multiplicity -------------------------------------------------------
 
 
-@needs_graph
 @by_item
 def test_edge_multiplicity_agrees_with_the_menu(m):
     """In a one-site lattice all p/2 edges are loops; otherwise two neighbours share mF edges."""
@@ -302,7 +293,6 @@ def test_edge_multiplicity_agrees_with_the_menu(m):
     assert _edge_multiplicity(A) == expected
 
 
-@needs_graph
 @by_item
 def test_building_flags_multiple_edges(m, capsys):
     """Something is printed exactly when two sites share more than one edge, and it names the number."""
@@ -316,14 +306,12 @@ def test_building_flags_multiple_edges(m, capsys):
         assert "multiplicity" not in out.lower(), out
 
 
-@needs_graph
 def test_flag_is_printed_on_every_construction(capsys):
     for _ in range(2):
         HyperbolicPBCGraph(8, 8, "R101.25")
         assert "multiplicity" in capsys.readouterr().out.lower()
 
 
-@needs_graph
 def test_single_site_8_8_lattice_is_flagged(capsys):
     """R2.6 has one site and four edges, all loops, so its matrix is [[8]] (each loop counts twice)."""
     g = HyperbolicPBCGraph(8, 8, "R2.6")
@@ -334,7 +322,6 @@ def test_single_site_8_8_lattice_is_flagged(capsys):
     assert re.search(r"\b4\b", out), out
 
 
-@needs_graph
 def test_simple_8_8_lattice_prints_no_flag(capsys):
     HyperbolicPBCGraph(8, 8, "R99.13")
     assert "multiplicity" not in capsys.readouterr().out.lower()
@@ -641,9 +628,6 @@ INVARIANT_GENERA = [(2, 155), (156, 220), (221, 257), (258, 301)]
 # If set, the slow sweep writes one tab-separated line per menu item to <PBC_SWEEP_LOG>/invariants_genus_<a>-<b>.tsv.
 SWEEP_LOG = os.environ.get("PBC_SWEEP_LOG")
 INVARIANT_SAMPLE, INVARIANT_SEED = 60, 7
-# Where GRC cannot build the layers that test_lattice_spheres_agree_with_grc_for_every_type needs, it builds more
-# layers instead, if they have at most this many cells.
-GRC_BUDGET = 100_000
 
 
 @lru_cache(maxsize=None)
@@ -653,10 +637,7 @@ def _lattice_spheres(p, q, radius):
     These are the sizes of the layers of hypertiling's GRC kernel: its layer r holds the cells r edge crossings
     away from the centre cell, so the layers are the spheres around it (BFS over GRC graphs confirms this).  The
     recurrence is that of hypertiling.kernel.GRC_util.n2polyN, here in Python ints, because n2polyN computes in
-    int32.  n2polyN also reads its arrays at negative indices for odd q with 3 <= n <= (q - 1)/2 layers.  For
-    n = 3 and q <= 11 its result is still right, but otherwise it can be garbage, or n2polyN raises:
-    HyperbolicGraph(3, 9, 4, kernel="GRC") fails with an IndexError.  Those layers lie within distance (q - 3)/2
-    of the centre, where the lattice is a tree, and here they get the sizes of a tree, p * (p - 1)^(r - 1).
+    int32.
 
     fill[r] counts the sites at distance r that border two sites at distance r - 1, and for odd q ends[r] the ends
     of the edges between two sites at distance r, like n2polyN's fillers[r] and fillers[r + n].
@@ -685,12 +666,6 @@ def _lattice_spheres(p, q, radius):
                 ends[r] = 2 * ((p - 2) * (size[d] - fill[d] - ends[d]) + (p - 3) * (fill[d] + ends[d]))
             size[r] = (p - 1) * size[r - 1] - fill[r] - fill[r - 1] - ends[r - 1]
     return tuple(size)
-
-
-def _grc_works(q, layers):
-    """Whether hypertiling's GRC kernel can be trusted with this many layers of a {p,q} lattice: not for odd q with
-    3 to (q - 1)/2 layers (see _lattice_spheres)."""
-    return q % 2 == 0 or layers <= 2 or layers > (q - 1) // 2
 
 
 def _grc_spheres(p, q, layers):
@@ -903,8 +878,7 @@ def test_lattice_spheres_q3():
 
 
 def test_lattice_spheres_agree_with_n2polyN():
-    """hypertiling's n2polyN gives the same numbers wherever it works: from 2 layers on, not for odd q with 3 to
-    (q - 1)/2 layers, and well within int32."""
+    """hypertiling's n2polyN gives the same numbers from 2 layers on, well within int32."""
     checked = 0
     for p in range(3, 13):
         for q in range(3, 17):
@@ -912,10 +886,10 @@ def test_lattice_spheres_agree_with_n2polyN():
                 continue
             for layers in range(2, 11):
                 expected = _lattice_spheres(p, q, layers - 1)
-                if expected[-1] < 10**7 and _grc_works(q, layers):
+                if expected[-1] < 10**7:
                     assert tuple(n2polyN(p, q, layers).tolist()) == expected, (p, q, layers)
                     checked += 1
-    assert checked == 884
+    assert checked == 1034
 
 
 @pytest.mark.parametrize("p, q, layers", [(8, 8, 5), (3, 7, 14), (7, 3, 7), (3, 8, 12), (8, 3, 6), (4, 5, 8),
@@ -932,11 +906,9 @@ def test_lattice_spheres_agree_with_grc_for_every_type():
 
     The graph reaches out to the first sphere with at least as many sites as the largest lattice of the type has
     besides site 0.  From there on, the spheres of the infinite lattice keep growing (asserted ten steps further), so
-    no lattice of the type can have more sites on a sphere than the infinite lattice.  Where GRC cannot be trusted
-    with that many layers (odd q, see _lattice_spheres), the spheres needed lie within distance (q - 3)/2, where the
-    lattice is a tree, and GRC builds (q + 1)/2 layers instead if these have at most GRC_BUDGET cells, or else 2.
+    no lattice of the type can have more sites on a sphere than the infinite lattice.
     """
-    counts, problems = Counter(), []
+    types, problems = 0, []
     for (p, q), maps in sorted(conder._index().items()):
         others = max(m.sites for m in maps) - 1
         radius = 1
@@ -945,21 +917,11 @@ def test_lattice_spheres_agree_with_grc_for_every_type():
         further = _lattice_spheres(p, q, radius + 10)
         assert all(a < b for a, b in zip(further[1:], further[2:])), (p, q)
         layers = radius + 1
-        if _grc_works(q, layers):
-            counts["needed layers"] += 1
-        else:
-            half = (q - 1) // 2
-            assert radius < half
-            if sum(_lattice_spheres(p, q, half)) <= GRC_BUDGET:
-                layers = half + 1
-                counts["more layers"] += 1
-            else:
-                layers = 2
-                counts["2 layers"] += 1
         if _grc_spheres(p, q, layers) != _lattice_spheres(p, q, layers - 1):
             problems.append(f"{{{p},{q}}} with {layers} layers")
+        types += 1
     assert not problems, _report(problems)
-    assert counts == {"needed layers": 6519, "more layers": 23, "2 layers": 404}
+    assert types == 6946
 
 
 def test_invariant_chunks_cover_every_genus():
