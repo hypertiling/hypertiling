@@ -32,6 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 numba = ["numba"]
+plot3d = ["plotly"]  # 3D pictures of periodic lattices on their surface (hypertiling.pbc)
 test = [
   "pytest",
   "pytest-cov",
