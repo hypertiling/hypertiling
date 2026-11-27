@@ -21,14 +21,20 @@ the triangles crosses, and 2g edges left over (Eppstein 2003).  These give the Z
 along the edges, :func:`homology_class`.  :func:`meridians` then finds g disjoint simple closed curves along the edges
 whose classes are independent.  Cutting the surface open along them leaves a sphere with 2g holes, the first step
 towards drawing the lattice on a sphere with g handles.
+
+:func:`handles` finds such meridians together with a loop across each, :func:`chain` joins the 2g holes by a chain
+of paths made of the loops and of a path that runs from handle to handle, and :func:`cut` cuts a mesh open along
+edges.  :func:`net` puts it together: it cuts the surface along the meridians and the chain into a disk and maps that
+onto the unit disk with :func:`floater`, a net of the surface (drawn by :func:`hypertiling.graphics.pbc3d.plot_net`).
 """
 
 import operator
 from typing import NamedTuple
 
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, diags
 from scipy.sparse.csgraph import connected_components, dijkstra
+from scipy.sparse.linalg import splu
 
 from . import graph
 
@@ -474,7 +480,8 @@ def _bfs_tree(n_nodes, ends, usable, root=0):
 
     The tree uses only the edges where usable is True; several of them may join the same two nodes.  Returns parent,
     the edge from every node to its parent (-1 at the root and at the nodes it does not reach), and depth, the number
-    of edges from every node up to the root (-1 at the nodes it does not reach).  A node joins the tree from the
+    of edges from every node up to the root (-1 at the nodes it does not reach).  root may also be several nodes, which
+    grow a forest together, one tree for each.  A node joins the tree from the
     node with the smallest number in the layer above, along the edge with the smallest number, so the tree is the
     same on every run.
     """
@@ -488,7 +495,7 @@ def _bfs_tree(n_nodes, ends, usable, root=0):
     parent = np.full(n_nodes, -1, dtype=np.int64)
     depth = np.full(n_nodes, -1, dtype=np.int64)
     depth[root] = 0
-    layer, level = np.array([root]), 0
+    layer, level = np.atleast_1d(np.asarray(root, dtype=np.int64)), 0
     while len(layer):
         level += 1
         start, count = first[layer], first[layer + 1] - first[layer]
@@ -693,7 +700,7 @@ def _root_classes(parent, parent_node, mask):
 
 
 class Meridian(NamedTuple):
-    """A simple closed curve along the edges of a mesh, made by :func:`meridians`.
+    """A simple closed curve along the edges of a mesh, made by :func:`meridians` and :func:`handles`.
 
     Attributes
     ----------
@@ -717,68 +724,35 @@ class MeshTooCoarseError(ValueError):
     """A mesh is too coarse to find curves that keep apart; :func:`refine` it and try again."""
 
 
-_TRIES = 32  # how many of the shortest candidates from a root meridians tries until one crosses the polylines
+_TRIES = 32  # how many of the shortest candidates from a root the search tries until one crosses the polylines
 
 
-def meridians(mesh, homology=None, *, roots=8, seed=0):
-    """g disjoint simple closed curves along the edges of a mesh of genus g, whose Z2 homology classes are independent.
+def _near(ends, on):
+    """The vertices where on is True and their neighbours, as a boolean mask; ends are the ends of the edges."""
+    near = on.copy()
+    near[ends[on[ends[:, 0]], 1]] = True
+    near[ends[on[ends[:, 1]], 0]] = True
+    return near
 
-    Disjoint simple closed curves with independent classes do not separate the surface, so cutting it open along
-    these g leaves a sphere with 2g holes: they are meridians of the g handles of a sphere with handles.  The curves
-    keep off the sites and run along no edge of a polyline.  So they meet the edges of the lattice only at vertices
-    inside the polylines, and there they cross them from one side to the other.  They also keep apart: no vertex of
-    one is a vertex of another or a neighbour of one.
 
-    The curves are found one after the other, in what the curves before leave free.  Shortest-path trees grow there
-    from a few roots, and every edge outside a tree closes a cycle in it.  The cycle is a candidate if its class is not
-    in the span of the classes before and it crosses every polyline it meets.  Every tree offers the candidate with the
-    shortest loop from the root, out to one end of the edge and back from the other, and the curve is the shortest
-    of these.  The roots lie off the polylines, in every piece of the free part that has a cycle: ``roots`` of them in
-    the largest piece and one in every other.  In each piece, the first root is drawn at random from seed, and every
-    further one is the vertex farthest from the roots before it.
+def _extend_basis(basis, cls):
+    """Add a class outside the span of a basis to it.  The basis is a list of (pivot, vector) in echelon form."""
+    reduced = cls.copy()
+    for pivot, vector in basis:
+        if reduced[pivot]:
+            reduced ^= vector
+    basis.append((int(np.argmax(reduced)), reduced))
 
-    Parameters
-    ----------
-    mesh : SurfaceMesh
-        A closed, simplicial mesh, for example a flag mesh refined at least once.
-    homology : TreeCotree, optional
-        :func:`tree_cotree` of the mesh, made here if not given.
-    roots : int, default 8
-        How many shortest-path trees to search in the largest free piece for every curve: more find shorter curves,
-        more slowly.
-    seed : int, default 0
-        Seeds the choice of the first roots.  The same seed gives the same curves.
 
-    Returns
-    -------
-    list of Meridian
-        The g curves in the order found; none on a sphere.
+def _meridian_search(mesh, homology, roots, rng):
+    """The search for the next meridian, see meridians.
 
-    Raises
-    ------
-    ValueError
-        If the mesh is not a closed, simplicial surface, if homology does not belong to it, or if roots is not an
-        integer >= 1.
-    MeshTooCoarseError
-        If the search finds fewer than g curves.  A finer mesh, from :func:`refine`, has more room for them.
-
-    Examples
-    --------
-    >>> from hypertiling.pbc import HyperbolicPBCGraph
-    >>> mesh = refine(flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*")), 2)
-    >>> len(meridians(mesh))  # the genus
-    3
+    Returns candidates(free, basis), which lists the candidates for the next curve: cycles through the vertices where
+    free is True whose class is outside the span of basis, the classes of the curves before in echelon form.  Every
+    tree offers at most one, as a tuple (length, vertices, edges), and the list is sorted by length, the candidates of
+    earlier trees first among equal lengths.  The roots are drawn from rng.
     """
-    problems = _mesh_problems(mesh)
-    if problems:
-        raise ValueError(f"[hypertiling] Error: meridians needs a closed, simplicial mesh, such as a flag mesh refined "
-                         f"once: {problems[0]}.")
-    roots = _at_least(roots, 1, "roots")
-    genus, n_vertices, n_edges = mesh.genus, len(mesh.kind), len(mesh.edges)
-    if homology is None:
-        homology = tree_cotree(mesh)
-    if homology.mask.shape != (n_edges, 2 * genus):
-        raise ValueError("[hypertiling] Error: homology does not belong to this mesh; make it with tree_cotree(mesh).")
+    n_vertices, n_edges = len(mesh.kind), len(mesh.edges)
     ends, lengths, mask = mesh.edges, mesh.lengths, homology.mask
     rotation, side_edge = _rotation(mesh), mesh.tri_edges.ravel()
 
@@ -824,10 +798,7 @@ def meridians(mesh, homology=None, *, roots=8, seed=0):
                 return dist, (lengths[edges].sum(), vertices, edges)
         return dist, None
 
-    free = mesh.kind != SITE  # the vertices that the next curve may use
-    rng = np.random.default_rng(seed)
-    basis, curves = [], []  # the classes of the curves so far, reduced to echelon form: (pivot, vector)
-    for i in range(genus):
+    def candidates(free, basis):
         usable = free[ends].all(axis=1) & ~on_polyline
         a, b, w = ends[usable, 0], ends[usable, 1], lengths[usable]
         graph_h = csr_matrix((np.concatenate([w, w]), (np.concatenate([a, b]), np.concatenate([b, a]))),
@@ -839,7 +810,7 @@ def meridians(mesh, homology=None, *, roots=8, seed=0):
         size = np.bincount(part, minlength=n_parts)
         with_cycle = np.bincount(part[a], minlength=n_parts) >= size
         pieces = [piece for piece in np.lexsort((np.arange(n_parts), -size)) if with_cycle[piece]]  # largest first
-        best = None
+        found = []
         for rank, piece in enumerate(pieces):
             pool = (part == piece) & (crossing[:, 0] < 0)
             if not pool.any():
@@ -847,29 +818,930 @@ def meridians(mesh, homology=None, *, roots=8, seed=0):
             root = np.flatnonzero(pool)[rng.integers(np.count_nonzero(pool))]
             nearest = np.full(n_vertices, np.inf)
             for _ in range(roots if rank == 0 else 1):
-                dist, found = shortest_from(root, graph_h, usable, basis)
-                if found is not None and (best is None or found[0] < best[0]):
-                    best = found
+                dist, candidate = shortest_from(root, graph_h, usable, basis)
+                if candidate is not None:
+                    found.append(candidate)
                 nearest = np.minimum(nearest, dist)
                 spread = np.where(pool, nearest, -np.inf)
                 root = int(np.argmax(spread))  # the vertex of the pool farthest from the roots so far
                 if not spread[root] > 0:  # every vertex of the pool is a root already
                     break
-        if best is None:
+        return sorted(found, key=operator.itemgetter(0))
+
+    return candidates
+
+
+def _check_homology(mesh, homology, name):
+    """tree_cotree of a closed, simplicial mesh, made here if not given; raises ValueError for a mesh that is not."""
+    problems = _mesh_problems(mesh)
+    if problems:
+        raise ValueError(f"[hypertiling] Error: {name} needs a closed, simplicial mesh, such as a flag mesh refined "
+                         f"once: {problems[0]}.")
+    if homology is None:
+        return tree_cotree(mesh)
+    if homology.mask.shape != (len(mesh.edges), 2 * mesh.genus):
+        raise ValueError("[hypertiling] Error: homology does not belong to this mesh; make it with tree_cotree(mesh).")
+    return homology
+
+
+def meridians(mesh, homology=None, *, roots=8, seed=0):
+    """g disjoint simple closed curves along the edges of a mesh of genus g, whose Z2 homology classes are independent.
+
+    Disjoint simple closed curves with independent classes do not separate the surface, so cutting it open along
+    these g leaves a sphere with 2g holes: they are meridians of the g handles of a sphere with handles.  The curves
+    keep off the sites and run along no edge of a polyline.  So they meet the edges of the lattice only at vertices
+    inside the polylines, and there they cross them from one side to the other.  They also keep apart: no vertex of
+    one is a vertex of another or a neighbour of one.
+
+    The curves are found one after the other, in what the curves before leave free.  Shortest-path trees grow there
+    from a few roots, and every edge outside a tree closes a cycle in it.  The cycle is a candidate if its class is not
+    in the span of the classes before and it crosses every polyline it meets.  Every tree offers the candidate with the
+    shortest loop from the root, out to one end of the edge and back from the other, and the curve is the shortest
+    of these.  The roots lie off the polylines, in every piece of the free part that has a cycle: ``roots`` of them in
+    the largest piece and one in every other.  In each piece, the first root is drawn at random from seed, and every
+    further one is the vertex farthest from the roots before it.
+
+    :func:`handles` finds meridians in the same way, but each together with a loop across it, which the later
+    meridians keep away from.  Cutting a surface into a disk needs such loops.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed, simplicial mesh, for example a flag mesh refined at least once.
+    homology : TreeCotree, optional
+        :func:`tree_cotree` of the mesh, made here if not given.
+    roots : int, default 8
+        How many shortest-path trees to search in the largest free piece for every curve: more find shorter curves,
+        more slowly.
+    seed : int, default 0
+        Seeds the choice of the first roots.  The same seed gives the same curves.
+
+    Returns
+    -------
+    list of Meridian
+        The g curves in the order found; none on a sphere.
+
+    Raises
+    ------
+    ValueError
+        If the mesh is not a closed, simplicial surface, if homology does not belong to it, or if roots is not an
+        integer >= 1.
+    MeshTooCoarseError
+        If the search finds fewer than g curves.  A finer mesh, from :func:`refine`, has more room for them.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> mesh = refine(flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*")), 2)
+    >>> len(meridians(mesh))  # the genus
+    3
+    """
+    homology = _check_homology(mesh, homology, "meridians")
+    candidates = _meridian_search(mesh, homology, _at_least(roots, 1, "roots"), np.random.default_rng(seed))
+    genus, n_vertices = mesh.genus, len(mesh.kind)
+    free = mesh.kind != SITE  # the vertices that the next curve may use
+    basis, curves = [], []  # the classes of the curves so far, reduced to echelon form: (pivot, vector)
+    for i in range(genus):
+        found = candidates(free, basis)
+        if not found:
             raise MeshTooCoarseError(f"[hypertiling] Error: found only {i} of the {genus} meridians that keep apart; "
                                      f"refine the mesh and try again.")
-        length, vertices, edges = best
-        cls = homology_class(homology, edges)
-        curves.append(Meridian(vertices, edges, float(length), cls))
-        reduced = cls.copy()
-        for pivot, vector in basis:
-            if reduced[pivot]:
-                reduced ^= vector
-        basis.append((int(np.argmax(reduced)), reduced))
+        length, vertices, edges = found[0]
+        curves.append(Meridian(vertices, edges, float(length), homology_class(homology, edges)))
+        _extend_basis(basis, curves[-1].homology)
         on = np.zeros(n_vertices, dtype=bool)
         on[vertices] = True
-        near = on.copy()
-        near[ends[on[ends[:, 0]], 1]] = True
-        near[ends[on[ends[:, 1]], 0]] = True
-        free &= ~near
+        free &= ~_near(mesh.edges, on)
     return curves
+
+
+# --- cutting open ------------------------------------------------------------------------------------------------
+
+
+class CutMesh(NamedTuple):
+    """A closed mesh cut open along some of its edges, made by :func:`cut`.
+
+    The cut mesh has the same triangles, but a vertex on the cut gets a copy for every wedge of triangles around it
+    between two cut edges, and every cut edge becomes two edges of the boundary, one on either side.
+
+    Attributes
+    ----------
+    triangles : ndarray of int64, shape (T, 3)
+        The corners of triangle t of the mesh, in the same order, as vertices of the cut mesh.
+    origin : ndarray of int64, shape (M,)
+        The vertex of the mesh that every vertex of the cut mesh is a copy of.  It never decreases, so the copies of a
+        vertex follow each other, in the order of the smallest side ``3 t + i`` that leaves each of them.
+    boundary : list of ndarray of int64
+        The boundary loops, each a list of the sides of the triangles along the cut, in order around the loop with the
+        cut mesh on their left.  Side ``3 t + i`` runs from ``triangles[t, i]`` to ``triangles[t, (i + 1) % 3]``.
+    """
+
+    triangles: np.ndarray
+    origin: np.ndarray
+    boundary: list
+
+    @property
+    def euler_characteristic(self):
+        """Vertices - edges + triangles; the boundary sides are edges of their own, every other edge has two sides."""
+        n_triangles, on_boundary = len(self.triangles), sum(len(loop) for loop in self.boundary)
+        return len(self.origin) - (3 * n_triangles + on_boundary) // 2 + n_triangles
+
+
+def _cut(mesh, rotation, is_cut):
+    """cut, from the rotation of the mesh and a boolean mask of the edges to cut along."""
+    side_edge = mesh.tri_edges.ravel()
+    n_sides = len(side_edge)
+    sides = np.arange(n_sides)
+    # The corner of side s (at the vertex the side leaves) and the corner of ccw[s] lie in the same wedge, unless the
+    # edge between them, the one that ccw[s] leaves along, is cut.
+    joined = ~is_cut[side_edge[rotation.ccw]]
+    walk = csr_matrix((np.ones(np.count_nonzero(joined), dtype=np.int8), (sides[joined], rotation.ccw[joined])),
+                      shape=(n_sides, n_sides))
+    n_wedges, wedge = connected_components(walk, directed=True, connection="weak")
+    origin = np.empty(n_wedges, dtype=np.int64)
+    origin[wedge] = mesh.triangles.ravel()
+    first = np.full(n_wedges, n_sides)
+    np.minimum.at(first, wedge, sides)
+    order = np.lexsort((first, origin))
+    rank = np.empty(n_wedges, dtype=np.int64)
+    rank[order] = np.arange(n_wedges)
+    corner = rank[wedge]
+
+    # The wedge of a vertex on the cut starts with the one side that leaves it along a cut edge.  A boundary side ends
+    # where the next corner of its triangle is, and the boundary goes on along the side that leaves that wedge.
+    on_cut = sides[is_cut[side_edge]]
+    leaving = np.full(n_wedges, -1, dtype=np.int64)
+    leaving[corner[on_cut]] = on_cut
+    following = leaving[corner[sides - sides % 3 + (sides + 1) % 3]]
+    if (following[on_cut] < 0).any():
+        raise RuntimeError("[hypertiling] Error: internal error: a boundary side leads to no other.")
+    seen, loops = np.zeros(n_sides, dtype=bool), []
+    for s in on_cut.tolist():
+        if not seen[s]:
+            loop = [s]
+            seen[s] = True
+            while not seen[following[loop[-1]]]:
+                loop.append(int(following[loop[-1]]))
+                seen[loop[-1]] = True
+            loops.append(np.array(loop, dtype=np.int64))
+    return CutMesh(corner.reshape(-1, 3), origin[order], loops)
+
+
+def cut(mesh, edges):
+    """Cut a closed mesh open along some of its edges.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed mesh, from :func:`flag_mesh` or :func:`refine`.
+    edges : array_like of int
+        The edges to cut along.
+
+    Returns
+    -------
+    CutMesh
+        Cutting along a simple closed curve leaves the Euler characteristic as it is and adds two boundary loops;
+        cutting a surface with boundary along a path from one boundary loop to another raises it by one and joins the
+        two loops into one.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> mesh = refine(flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*")), 2)
+    >>> sphere = cut(mesh, np.concatenate([m.edges for m in meridians(mesh)]))
+    >>> len(sphere.boundary), sphere.euler_characteristic  # a sphere with 2g = 6 holes
+    (6, -4)
+    """
+    is_cut = np.zeros(len(mesh.edges), dtype=bool)
+    is_cut[np.asarray(edges, dtype=np.int64)] = True
+    return _cut(mesh, _rotation(mesh), is_cut)
+
+
+def _copies(mesh, rotation, corner, curve):
+    """The copies of the vertices of a curve on its left and on its right, in a mesh cut along it.
+
+    corner is ``triangles.ravel()`` of the cut mesh.  Edge k of the curve runs from its vertex k to vertex k + 1; the
+    side along it in that direction lies on the left of the curve and starts at the left copy of vertex k, and the
+    side back starts at the right copy of vertex k + 1.  Returns two arrays aligned with ``curve.vertices``.
+    """
+    edges = curve.edges
+    forward = mesh.edges[edges, 0] == curve.vertices
+    along = np.where(forward, rotation.forward[edges], rotation.backward[edges])
+    back = np.where(forward, rotation.backward[edges], rotation.forward[edges])
+    return corner[along], np.roll(corner[back], 1)
+
+
+class _CutGraph:
+    """Shortest paths in a closed mesh cut open along some of its edges.
+
+    The paths run through the edges that are not cut, from a start to an end, and through usable vertices in between:
+    a path leaves its start for a usable vertex and enters its end from one, so it never passes through a start or an
+    end.  The callers keep the vertices on the boundary out of the usable ones.
+    """
+
+    def __init__(self, mesh, rotation, is_cut):
+        self.mesh = mesh
+        self.rotation = rotation
+        self.cut = _cut(mesh, rotation, is_cut)
+        self.corner = self.cut.triangles.ravel()
+        self.origin = self.cut.origin
+        self.n = len(self.origin)
+        sides = np.arange(len(self.corner))
+        after = sides - sides % 3 + (sides + 1) % 3
+        self.sides = np.stack([self.corner, self.corner[after]], axis=1)  # every side as an edge of the cut mesh
+        inner = rotation.forward[~is_cut]  # one side along every edge that is not cut
+        self.u, self.v = self.corner[inner], self.corner[after[inner]]
+        self.length = mesh.lengths[mesh.tri_edges.ravel()[inner]]
+        self.on_boundary = np.zeros(self.n, dtype=bool)
+        for loop in self.cut.boundary:
+            self.on_boundary[self.corner[loop]] = True
+        keys = np.sort(mesh.edges, axis=1) @ np.array([len(mesh.kind), 1])
+        self._by_key = np.argsort(keys)
+        self._keys = keys[self._by_key]
+
+    def near(self, on):
+        """The vertices where on is True and their neighbours in the cut mesh."""
+        return _near(self.sides, on)
+
+    def inside(self, vertices):
+        """The copy in the cut mesh of each of some vertices of the mesh that are not on the cut."""
+        return np.searchsorted(self.origin, vertices)
+
+    def search(self, starts, ends, usable, separately=False, costly=None):
+        """Dijkstra from the starts to the ends (boolean masks) through the usable vertices.
+
+        Entering a vertex where costly is True costs _PENALTY on top of the length, so the paths keep off them where
+        they can.  Returns the starts as indices, and the distances and predecessors of scipy's dijkstra: from every
+        start on its own if separately, else from the nearest start.
+        """
+        u, v, w = self.u, self.v, self.length
+        both = usable[u] & usable[v]
+        out_u, out_v = starts[u] & usable[v], starts[v] & usable[u]
+        in_v, in_u = usable[u] & ends[v], usable[v] & ends[u]
+        rows = np.concatenate([u[both], v[both], u[out_u], v[out_v], u[in_v], v[in_u]])
+        cols = np.concatenate([v[both], u[both], v[out_u], u[out_v], v[in_v], u[in_u]])
+        weights = np.concatenate([w[both], w[both], w[out_u], w[out_v], w[in_v], w[in_u]])
+        if costly is not None:
+            weights = weights + _PENALTY * costly[cols]
+        graph_s = csr_matrix((weights, (rows, cols)), shape=(self.n, self.n))
+        indices = np.flatnonzero(starts)
+        if separately:
+            dist, pred = dijkstra(graph_s, indices=indices, return_predecessors=True)
+        else:
+            dist, pred, _ = dijkstra(graph_s, indices=indices, return_predecessors=True, min_only=True)
+        return indices, dist, pred
+
+    def path(self, pred, end):
+        """The vertices of the cut mesh along the path that the predecessors pred lead to end on, from its start."""
+        path = [int(end)]
+        while pred[path[-1]] >= 0:
+            path.append(int(pred[path[-1]]))
+        return np.array(path[::-1], dtype=np.int64)
+
+    def edges_along(self, vertices):
+        """The edges of the mesh between consecutive vertices of a path (as vertices of the mesh)."""
+        a, b = vertices[:-1], vertices[1:]
+        n_vertices = len(self.mesh.kind)
+        return self._by_key[np.searchsorted(self._keys, np.minimum(a, b) * n_vertices + np.maximum(a, b))]
+
+
+# --- handles -----------------------------------------------------------------------------------------------------
+
+
+class Handle(NamedTuple):
+    """A handle of a surface: a meridian and a loop that crosses it once, made by :func:`handles`.
+
+    Attributes
+    ----------
+    meridian : Meridian
+    loop : Meridian
+        A simple closed curve that meets the meridian only at its first vertex, ``loop.vertices[0]``, and crosses it
+        there from right to left (as the meridian runs along its vertices): ``loop.edges[0]`` leaves that vertex on the
+        left of the meridian, and ``loop.edges[-1]`` comes back to it from the right.
+    """
+
+    meridian: Meridian
+    loop: Meridian
+
+
+_PENALTY = 1e4  # what a path pays for every vertex next to another cut, when it cannot keep off them all
+_BASES = 12  # how many vertices of a meridian handles tries as the crossing of its loop
+
+
+def _free_rank(mesh, homology, free):
+    """The rank of the Z2 classes of the closed walks through the vertices where free is True.
+
+    Every edge between free vertices that a breadth-first forest of them does not use closes a cycle, and these cycles
+    span the closed walks.  Where g' handles of a surface of genus g are cut out, the rest has genus g - g', and the
+    walks that keep out of the handles have classes of rank 2 (g - g') if they have room enough.
+    """
+    ends, n_vertices = mesh.edges, len(mesh.kind)
+    usable = free[ends].all(axis=1)
+    graph_f = csr_matrix((np.ones(np.count_nonzero(usable), dtype=np.int8), (ends[usable, 0], ends[usable, 1])),
+                         shape=(n_vertices, n_vertices))
+    _, piece = connected_components(graph_f, directed=False)
+    vertices = np.flatnonzero(free)
+    roots = vertices[np.unique(piece[vertices], return_index=True)[1]]
+    parent, _ = _bfs_tree(n_vertices, ends, usable, roots)
+    has = parent >= 0
+    parent_node = np.where(has, ends[np.maximum(parent, 0)].sum(axis=1) - np.arange(n_vertices), -1)
+    classes = _root_classes(parent, parent_node, homology.mask)
+    in_forest = np.zeros(len(ends), dtype=bool)
+    in_forest[parent[has]] = True
+    closing = np.flatnonzero(usable & ~in_forest)
+    cycles = classes[ends[closing, 0]] ^ classes[ends[closing, 1]] ^ homology.mask[closing]
+    return gf2_rank(np.unique(cycles, axis=0)) if len(cycles) else 0
+
+
+def _loop_candidates(mesh, rotation, homology, curves, loops):
+    """Loops across the last of some meridians, shortest first, that keep away from the other meridians and the loops.
+
+    The loops run in the mesh cut along the meridians, from the left copy of a vertex of the last one to its right
+    copy, through vertices that are not on the cut, not on one of the loops and no neighbours of either, except of the
+    two copies of the last meridian.  Up to _BASES vertices of the meridian are tried, evenly spaced along it, and
+    every one gives at most one loop.  Returns a list of Meridian, closed curves that start at their crossing.
+    """
+    is_cut = np.zeros(len(mesh.edges), dtype=bool)
+    for curve in curves:
+        is_cut[curve.edges] = True
+    graph_s = _CutGraph(mesh, rotation, is_cut)
+    last = curves[-1]
+    left, right = _copies(mesh, rotation, graph_s.corner, last)
+    taken = np.zeros(graph_s.n, dtype=bool)
+    for loop in loops:
+        taken[graph_s.inside(loop.vertices[1:])] = True
+    others = graph_s.on_boundary.copy()
+    others[left], others[right] = False, False
+    usable = ~graph_s.on_boundary & ~graph_s.near(others | taken)
+
+    bases = np.unique(np.round(np.linspace(0, len(last.vertices) - 1, min(_BASES, len(last.vertices)))).astype(int))
+    starts, ends = np.zeros(graph_s.n, dtype=bool), np.zeros(graph_s.n, dtype=bool)
+    starts[left[bases]], ends[right[bases]] = True, True
+    indices, dist, pred = graph_s.search(starts, ends, usable, separately=True)
+    to = np.full(graph_s.n, -1, dtype=np.int64)
+    to[left[bases]] = right[bases]
+    reach = dist[np.arange(len(indices)), to[indices]]
+    found = []
+    for k in np.argsort(reach, kind="stable"):
+        if not np.isfinite(reach[k]):
+            break
+        vertices = graph_s.origin[graph_s.path(pred[k], to[indices[k]])][:-1]  # back at the crossing: drop it
+        edges = graph_s.edges_along(np.append(vertices, vertices[0]))
+        found.append(Meridian(vertices, edges, float(mesh.lengths[edges].sum()), homology_class(homology, edges)))
+    return found
+
+
+def handles(mesh, homology=None, *, roots=8, seed=0):
+    """g handles of a mesh of genus g: disjoint meridians, each with a loop across it that misses the others.
+
+    The meridians are the curves of :func:`meridians`, but every one comes with a loop that crosses it once and keeps
+    off the other meridians and loops, and their neighbours.  Cutting along the meridians leaves a sphere with 2g
+    holes, two for every meridian, and every loop becomes a path from one of its two holes to the other.  Together
+    with a path that runs from handle to handle, see :func:`chain`, they cut the sphere open into a disk.
+
+    The handles are found one after the other.  A meridian is searched as in :func:`meridians`, among the vertices
+    that the handles before leave free, and its loop is the shortest one through one of a dozen vertices along it.
+    The next meridian keeps off the loop and its neighbours, too.  On a coarse mesh, the neighbours of a handle can
+    cut off room that the later handles need: the classes of the closed walks through the free vertices then have a
+    rank below 2(g - k) after k handles.  Such a handle is passed over for the next candidate, a longer meridian from
+    another tree or a longer loop.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed, simplicial mesh, for example a flag mesh refined at least once.
+    homology : TreeCotree, optional
+        :func:`tree_cotree` of the mesh, made here if not given.
+    roots : int, default 8
+        How many shortest-path trees to search in the largest free piece for every meridian.
+    seed : int, default 0
+        Seeds the choice of the first roots.  The same seed gives the same handles.
+
+    Returns
+    -------
+    list of Handle
+        The g handles in the order found; none on a sphere.
+
+    Raises
+    ------
+    ValueError
+        If the mesh is not a closed, simplicial surface, if homology does not belong to it, or if roots is not an
+        integer >= 1.
+    MeshTooCoarseError
+        If fewer than g handles fit.  A finer mesh, from :func:`refine`, has more room for them.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> mesh = refine(flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*")), 2)
+    >>> len(handles(mesh))  # the genus
+    3
+    """
+    homology = _check_homology(mesh, homology, "handles")
+    candidates = _meridian_search(mesh, homology, _at_least(roots, 1, "roots"), np.random.default_rng(seed))
+    genus, n_vertices, ends = mesh.genus, len(mesh.kind), mesh.edges
+    rotation = _rotation(mesh)
+    free = mesh.kind != SITE
+    basis, found = [], []
+    for k in range(genus):
+        handle = None
+        for length, vertices, edges in candidates(free, basis):
+            meridian = Meridian(vertices, edges, float(length), homology_class(homology, edges))
+            on = np.zeros(n_vertices, dtype=bool)
+            on[vertices] = True
+            beside = free & ~_near(ends, on)
+            curves = [h.meridian for h in found] + [meridian]
+            for loop in _loop_candidates(mesh, rotation, homology, curves, [h.loop for h in found]):
+                on = np.zeros(n_vertices, dtype=bool)
+                on[loop.vertices] = True
+                rest = beside & ~_near(ends, on)
+                if k == genus - 1 or _free_rank(mesh, homology, rest) == 2 * (genus - k - 1):
+                    handle, free = Handle(meridian, loop), rest
+                    break
+            if handle is not None:
+                break
+        if handle is None:
+            raise MeshTooCoarseError(f"[hypertiling] Error: found only {k} of the {genus} handles that keep apart; "
+                                     f"refine the mesh and try again.")
+        found.append(handle)
+        _extend_basis(basis, handle.meridian.homology)
+    return found
+
+
+# --- the chain ---------------------------------------------------------------------------------------------------
+
+
+class ChainPath(NamedTuple):
+    """A path of a :class:`Chain`, along the edges of a mesh.
+
+    Attributes
+    ----------
+    vertices : ndarray of int64, shape (m + 1,)
+        The vertices along the path, from a vertex of one meridian to a vertex of another or of the same one.
+    edges : ndarray of int64, shape (m,)
+        ``edges[k]`` joins ``vertices[k]`` and ``vertices[k + 1]``.
+    length : float
+        The intrinsic length of the path.
+    """
+
+    vertices: np.ndarray
+    edges: np.ndarray
+    length: float
+
+
+class Chain(NamedTuple):
+    """The paths that cut a sphere with 2g holes open into a disk, made by :func:`chain`.
+
+    Cutting a surface along the meridians of g handles leaves a sphere with 2g holes, the left and the right copy of
+    every meridian.  The chain runs through all of them in the order A_1, B_1, A_2, B_2, ..., A_g, B_g, where A_k and
+    B_k are the two copies of one meridian: path 2k - 2 from A_k to B_k is the loop of the handle, and path 2k - 1
+    from B_k to A_(k + 1) joins two handles.  At A_(k + 1) the chain arrives at a vertex of the meridian, and it
+    leaves B_(k + 1) from the other copy of the same vertex; so the paths that join the handles make up one path that
+    crosses the meridians.  It crosses each one halfway round from the loop, give or take a sixth, unless there is
+    no room for that (see :func:`chain`).
+
+    Attributes
+    ----------
+    holes : ndarray of int64, shape (2g, 2)
+        Row 2k - 2 is A_k and row 2k - 1 is B_k: the handle (an index into the list given to :func:`chain`) and the
+        side, 0 for the left copy of its meridian and 1 for the right copy.
+    paths : list of ChainPath
+        The 2g - 1 paths in order, each from its first hole to the next.
+    """
+
+    holes: np.ndarray
+    paths: list
+
+
+_WINDOW = (1 / 3, 2 / 3)  # where the chain crosses a meridian, as a fraction of its length from where the loop does
+
+
+def chain(mesh, handles):
+    """The chain of paths through the holes left by cutting a mesh along the meridians of its handles.
+
+    The loops of the handles are the paths from A_k to B_k.  The paths between the handles are found greedily: from
+    the first handle, a shortest path runs to the nearest unvisited meridian, crosses it, and goes on from the other
+    copy of the vertex where it arrived.  It keeps off the loops, the paths before and the other meridians, and their
+    neighbours.  It leaves and reaches a meridian only in its middle third, counted from the crossing of the loop.
+    Every handle is tried as the first, and the shortest chain wins.
+
+    Where no such chain fits, the rules are relaxed in two steps: first the paths may reach a meridian anywhere and
+    leave it elsewhere than at the twin of their arrival, then they may also pass next to the other cuts, at a price
+    per vertex.  The disk stays a disk either way; the relaxed chain only makes the handles twist more in 3D.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed, simplicial mesh of genus g >= 1.
+    handles : list of Handle
+        The g handles of the mesh, from :func:`handles`.
+
+    Returns
+    -------
+    Chain
+
+    Raises
+    ------
+    ValueError
+        If there is not one handle for every handle of the surface.
+    MeshTooCoarseError
+        If no chain fits.  A finer mesh, from :func:`refine`, has more room.
+    """
+    genus = len(handles)
+    if genus != mesh.genus or not genus:
+        raise ValueError(f"[hypertiling] Error: chain needs the {mesh.genus} handles of a mesh of genus "
+                         f"{mesh.genus} >= 1, not {genus}.")
+    rotation = _rotation(mesh)
+    is_cut = np.zeros(len(mesh.edges), dtype=bool)
+    for h in handles:
+        is_cut[h.meridian.edges] = True
+    graph_s = _CutGraph(mesh, rotation, is_cut)
+    n = graph_s.n
+    hole = np.full(n, -1, dtype=np.int64)  # 2 k + side for the copies of the meridian of handle k
+    twin = np.full(n, -1, dtype=np.int64)  # the other copy of the same vertex
+    window = np.zeros(n, dtype=bool)  # halfway round from the loop
+    loop_paths = []  # the loops in the cut mesh, from the left copy of their crossing to the right copy
+    for k, h in enumerate(handles):
+        left, right = _copies(mesh, rotation, graph_s.corner, h.meridian)
+        hole[left], hole[right] = 2 * k, 2 * k + 1
+        twin[left], twin[right] = right, left
+        arc = np.concatenate([[0.0], np.cumsum(mesh.lengths[h.meridian.edges])[:-1]])
+        base = int(np.flatnonzero(h.meridian.vertices == h.loop.vertices[0])[0])
+        turn = ((arc - arc[base]) % h.meridian.length) / h.meridian.length
+        middle = (turn >= _WINDOW[0]) & (turn <= _WINDOW[1])
+        window[left[middle]], window[right[middle]] = True, True
+        loop_paths.append(np.concatenate([[left[base]], graph_s.inside(h.loop.vertices[1:]), [right[base]]]))
+    on_loop = np.zeros(n, dtype=bool)
+    for path in loop_paths:
+        on_loop[path] = True
+    near_hole = [graph_s.near(hole == h) for h in range(2 * genus)]
+
+    everywhere = hole >= 0
+
+    def joining(starts, targets, busy, level):
+        """The shortest path from starts to a hole in targets, or None.
+
+        At level 0 it ends in the middle third of a hole whose twin is free, and keeps off the neighbours of the
+        loops, of the paths before and of the holes other than its own; at level 1 it may end anywhere on a hole; at
+        level 2 it may also pass those neighbours, at a price.
+        """
+        near = graph_s.near(busy)
+        ends = np.isin(hole, list(targets)) & (window if level == 0 else everywhere) & ~busy & ~busy[
+            np.maximum(twin, 0)]
+        if level < 2:
+            ends &= ~near & ~near[np.maximum(twin, 0)]
+        open_holes = set(hole[starts].tolist()) | set(targets)
+        crowded = near.copy()
+        for h in range(2 * genus):
+            if h not in open_holes:
+                crowded |= near_hole[h]
+        usable = ~graph_s.on_boundary & ~busy
+        costly = None
+        if level < 2:
+            usable &= ~crowded
+        else:
+            costly = crowded
+        _, dist, pred = graph_s.search(starts, ends, usable, costly=costly)
+        reached = np.flatnonzero(ends & np.isfinite(dist))
+        for end in reached[np.argsort(dist[reached], kind="stable")]:  # the nearest end whose path passes no other hole
+            path = graph_s.path(pred, end)
+            if not any(near_hole[h][path[1:-1]].any() for h in targets if h != hole[end]):
+                return path, float(dist[end])
+        if len(reached) and len(targets) > 1:  # every path passes near another hole: try with the nearest one alone
+            return joining(starts, {int(hole[reached[np.argmin(dist[reached])]])}, busy, level)
+        if len(reached):
+            end = reached[np.argmin(dist[reached])]
+            return graph_s.path(pred, end), float(dist[end])
+        return None
+
+    best = None
+    for level in range(3 if genus > 1 else 0):
+        for first in range(genus):
+            busy = on_loop.copy()
+            near = graph_s.near(busy)
+            starts = (window if level == 0 else everywhere) & ((hole == 2 * first) | (hole == 2 * first + 1)) & ~busy
+            if level < 2:
+                starts &= ~near & ~near[np.maximum(twin, 0)]
+            holes, paths, total = [], [], 0.0
+            visited = {first}
+            while len(visited) < genus:
+                targets = {h for h in range(2 * genus) if h // 2 not in visited}
+                found = joining(starts, targets, busy, level)
+                if found is None and level and starts.sum() == 1:  # leave the hole elsewhere than the twin
+                    starts = (hole == int(hole[np.flatnonzero(starts)[0]])) & ~busy
+                    found = joining(starts, targets, busy, level)
+                if found is None:
+                    break
+                path, length = found
+                if not holes:
+                    holes = [int(hole[path[0]]) ^ 1, int(hole[path[0]])]
+                holes += [int(hole[path[-1]]), int(hole[path[-1]]) ^ 1]
+                paths.append(path)
+                total += length
+                busy[path] = True
+                visited.add(int(hole[path[-1]]) // 2)
+                starts = np.zeros(n, dtype=bool)
+                starts[twin[path[-1]]] = True
+            if len(visited) == genus and (best is None or total < best[0]):
+                best = (total, holes, paths)
+        if best is not None:
+            break
+    if genus == 1:
+        best = (0.0, [0, 1], [])
+    if best is None:
+        raise MeshTooCoarseError("[hypertiling] Error: no chain of paths between the handles fits; refine the mesh "
+                                 "and try again.")
+    _, holes, spine = best
+
+    paths = []
+    for k in range(genus):
+        loop = loop_paths[holes[2 * k] // 2]
+        paths.append(loop if hole[loop[0]] == holes[2 * k] else loop[::-1])
+        if k < genus - 1:
+            paths.append(spine[k])
+    chain_paths = []
+    for path in paths:
+        vertices = graph_s.origin[path]
+        edges = graph_s.edges_along(vertices)
+        chain_paths.append(ChainPath(vertices, edges, float(mesh.lengths[edges].sum())))
+    return Chain(np.array([[h // 2, h % 2] for h in holes], dtype=np.int64).reshape(-1, 2), chain_paths)
+
+
+# --- the disk ----------------------------------------------------------------------------------------------------
+
+
+def _corner_angles(curvature, side):
+    """The angle at every corner of triangles with the given lengths; side i runs from corner i to corner i + 1."""
+    x, y, opposite = side, np.roll(side, 1, axis=1), np.roll(side, -1, axis=1)
+    if curvature < 0:
+        cos = (np.cosh(x) * np.cosh(y) - np.cosh(opposite)) / (np.sinh(x) * np.sinh(y))
+    elif curvature > 0:
+        cos = (np.cos(opposite) - np.cos(x) * np.cos(y)) / (np.sin(x) * np.sin(y))
+    else:
+        cos = (x * x + y * y - opposite * opposite) / (2 * x * y)
+    return np.arccos(np.clip(cos, -1.0, 1.0))
+
+
+def floater(triangles, lengths, angles, boundary, positions):
+    """Floater's mean-value map of a triangulated disk into the plane, with its boundary fixed on a convex polygon.
+
+    Every vertex inside goes to a weighted mean of its neighbours, with the mean-value weights of Floater (2003): the
+    weight of the edge from u to v is the sum of tan(a/2) over the angles a at u of the two triangles along the edge,
+    divided by the length of the edge.  These weights are positive, so by Floater's theorem the map is one to one
+    whenever the boundary goes in order onto a strictly convex polygon, such as distinct points on a circle in
+    counterclockwise order.  The map is computed with a sparse LU decomposition, and every triangle must come out with
+    a positive area.
+
+    Parameters
+    ----------
+    triangles : array_like of int, shape (T, 3)
+        The triangles of a disk, all counterclockwise.  The vertices are numbered 0 to M - 1.
+    lengths : array_like of float, shape (T, 3)
+        The length of every side; side i runs from corner i to corner i + 1.
+    angles : array_like of float, shape (T, 3)
+        The angle at every corner, between 0 and pi.
+    boundary : array_like of int, shape (B,)
+        The vertices around the boundary, in order with the disk on their left.
+    positions : array_like of float, shape (B, 2)
+        Where they go: the corners of a convex polygon, counterclockwise.
+
+    Returns
+    -------
+    ndarray of float64, shape (M, 2)
+
+    Raises
+    ------
+    ValueError
+        If a triangle comes out with an area that is not positive, which Floater's theorem rules out for a disk
+        whose boundary goes in order onto a strictly convex polygon.
+
+    Examples
+    --------
+    >>> square = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]  # a square around the vertex 4
+    >>> side = np.array([[1, 0.5 ** 0.5, 0.5 ** 0.5]] * 4)
+    >>> corners = [[0, 0], [1, 0], [1, 1], [0, 1]]
+    >>> floater(square, side, _corner_angles(0, side), [0, 1, 2, 3], corners)[4].round(12)
+    array([0.5, 0.5])
+    """
+    triangles = np.asarray(triangles, dtype=np.int64)
+    lengths, angles = np.asarray(lengths, dtype=float), np.asarray(angles, dtype=float)
+    boundary, positions = np.asarray(boundary, dtype=np.int64), np.asarray(positions, dtype=float)
+    n_vertices = int(triangles.max()) + 1
+    half = np.tan(angles / 2)
+    rows = np.concatenate([triangles.ravel(), triangles.ravel()])
+    cols = np.concatenate([np.roll(triangles, -1, axis=1).ravel(), np.roll(triangles, 1, axis=1).ravel()])
+    values = np.concatenate([(half / lengths).ravel(), (half / np.roll(lengths, 1, axis=1)).ravel()])
+    weights = csr_matrix((values, (rows, cols)), shape=(n_vertices, n_vertices))  # adds up the two triangles
+    inner = np.ones(n_vertices, dtype=bool)
+    inner[boundary] = False
+    inside = np.flatnonzero(inner)
+    xy = np.zeros((n_vertices, 2))
+    xy[boundary] = positions
+    if len(inside):
+        laplace = (diags(np.asarray(weights.sum(axis=1)).ravel()) - weights).tocsr()
+        system = laplace[inside][:, inside].tocsc()
+        xy[inside] = splu(system).solve(np.asarray(weights[inside][:, boundary] @ positions))
+    p = xy[triangles]
+    area = ((p[:, 1, 0] - p[:, 0, 0]) * (p[:, 2, 1] - p[:, 0, 1])
+            - (p[:, 1, 1] - p[:, 0, 1]) * (p[:, 2, 0] - p[:, 0, 0])) / 2
+    if not (area > 0).all():
+        raise ValueError(f"[hypertiling] Error: floater gives {np.count_nonzero(area <= 0)} of the {len(area)} "
+                         f"triangles an area <= 0; the triangles must form a disk, all counterclockwise, and the "
+                         f"boundary must go in order onto a strictly convex polygon.")
+    return xy
+
+
+# --- nets --------------------------------------------------------------------------------------------------------
+
+
+def segment_labels(genus):
+    """The pieces of the boundary of a :class:`Net` of genus g, in order counterclockwise.
+
+    Holes are numbered along the chain, A_1 = 0, B_1 = 1, ..., A_g = 2g - 2, B_g = 2g - 1, and so are the paths of the
+    chain, 0 to 2g - 2.  The boundary runs once around A_1, up the left side of every path to B_g, once around B_g and
+    back down the right sides.  On the way it passes the arcs of the other holes, which the chain splits in two: the
+    left arc on the way up and the right one on the way back.
+
+    Parameters
+    ----------
+    genus : int
+        At least 1.
+
+    Returns
+    -------
+    list of tuple
+        8g - 4 labels: ``("hole", h, part)`` with part ``"all"``, ``"left"`` or ``"right"``, and ``("path", j, side)``
+        with side ``"left"`` or ``"right"``.
+
+    Examples
+    --------
+    >>> segment_labels(1)
+    [('hole', 0, 'all'), ('path', 0, 'left'), ('hole', 1, 'all'), ('path', 0, 'right')]
+    >>> len(segment_labels(3))
+    20
+    """
+    last = 2 * _at_least(genus, 1, "genus") - 1  # the last hole, B_g
+    labels = [("hole", 0, "all")]
+    for j in range(last):
+        labels += [("path", j, "left"), ("hole", j + 1, "all" if j + 1 == last else "left")]
+    for j in range(last - 1, -1, -1):
+        labels.append(("path", j, "right"))
+        if j:
+            labels.append(("hole", j, "right"))
+    return labels
+
+
+class Net(NamedTuple):
+    """A closed mesh of genus g >= 1 cut open into a disk and mapped onto the unit disk, made by :func:`net`.
+
+    The disk D is the mesh cut along the meridians of its g handles and along the chain.  Its boundary is a chain of
+    8g - 4 segments, see :func:`segment_labels`: arcs of the holes, which are copies of the meridians, and the two
+    sides of every path of the chain.  The net puts every segment on an arc of the unit circle as long as its share of
+    the boundary, each vertex at its share of the segment, and the vertices inside by :func:`floater`, with the angles
+    and lengths of the triangles in the hyperbolic plane (or on the sphere or the Euclidean plane).
+
+    Attributes
+    ----------
+    mesh : SurfaceMesh
+        The mesh that was cut: the given one, or a refinement of it if that was too coarse.
+    handles : list of Handle
+        The g handles, from :func:`handles`.
+    chain : Chain
+        The chain of 2g - 1 paths, from :func:`chain`.
+    triangles : ndarray of int64, shape (T, 3)
+        The corners of triangle t of the mesh as vertices of the disk.
+    origin : ndarray of int64, shape (M,)
+        The vertex of the mesh that every vertex of the disk is a copy of.
+    boundary : ndarray of int64, shape (B,)
+        The vertices around the boundary of the disk, counterclockwise, from the start of the first segment.
+    segments : ndarray of int64, shape (8g - 4,)
+        Where every segment starts in boundary.  Segment s runs from ``boundary[segments[s]]`` to the start of the
+        next one, back to ``boundary[0]`` for the last.
+    xy : ndarray of float64, shape (M, 2)
+        Every vertex of the disk in the unit disk; the boundary goes counterclockwise around the unit circle.
+    """
+
+    mesh: SurfaceMesh
+    handles: list
+    chain: Chain
+    triangles: np.ndarray
+    origin: np.ndarray
+    boundary: np.ndarray
+    segments: np.ndarray
+    xy: np.ndarray
+
+    @property
+    def genus(self):
+        """The genus of the surface."""
+        return len(self.handles)
+
+    @property
+    def labels(self):
+        """The labels of the segments, :func:`segment_labels` of the genus."""
+        return segment_labels(self.genus)
+
+
+def _disk(mesh, rotation, handles_, chain_):
+    """Cut a mesh along the meridians of its handles and the chain; returns the disk, its boundary and segments."""
+    genus, n_edges = len(handles_), len(mesh.edges)
+    owner = np.full(n_edges, -1, dtype=np.int64)  # the meridian (k) or path (g + j) along every edge
+    first_end = np.full(n_edges, -1, dtype=np.int64)  # the vertex it runs along the edge from
+    for k, h in enumerate(handles_):
+        owner[h.meridian.edges], first_end[h.meridian.edges] = k, h.meridian.vertices
+    for j, path in enumerate(chain_.paths):
+        if (owner[path.edges] >= 0).any():
+            raise RuntimeError("[hypertiling] Error: internal error: the chain runs along another cut.")
+        owner[path.edges], first_end[path.edges] = genus + j, path.vertices[:-1]
+    disk = _cut(mesh, rotation, owner >= 0)
+    if len(disk.boundary) != 1 or disk.euler_characteristic != 1:
+        raise RuntimeError(f"[hypertiling] Error: internal error: the cut leaves {len(disk.boundary)} boundary loops "
+                           f"and the Euler characteristic {disk.euler_characteristic}, not a disk.")
+
+    loop = disk.boundary[0]
+    corner = disk.triangles.ravel()
+    edge = mesh.tri_edges.ravel()[loop]
+    along = disk.origin[corner[loop]] == first_end[edge]  # runs the way its curve does, so it is on its left
+    hole_of = np.full((genus, 2), -1, dtype=np.int64)
+    hole_of[chain_.holes[:, 0], chain_.holes[:, 1]] = np.arange(2 * genus)
+    on_path = owner[edge] >= genus
+    code = np.where(on_path, 2 * genus + 2 * (owner[edge] - genus) + ~along,
+                    hole_of[np.minimum(owner[edge], genus - 1), (~along).astype(np.int64)])
+    starts = np.flatnonzero(code != np.roll(code, 1))
+    codes = code[starts]
+    first = int(np.flatnonzero(codes == 0)[0])  # around A_1
+    starts, codes = np.roll(starts, -first), np.roll(codes, -first)
+    expected = [h if kind == "hole" else 2 * genus + 2 * h + (part == "right")
+                for kind, h, part in segment_labels(genus)]
+    if codes.tolist() != expected:
+        raise RuntimeError("[hypertiling] Error: internal error: the boundary of the disk is not in the order of the "
+                           "chain.")
+    loop = np.roll(loop, -starts[0])
+    return disk, corner[loop], (starts - starts[0]) % len(loop), mesh.lengths[mesh.tri_edges.ravel()[loop]]
+
+
+def net(lattice, *, refine=2, max_refine=2, roots=8, seed=0):
+    """Cut the surface of a lattice of genus g >= 1 open into a disk and map it onto the unit disk.
+
+    The surface is cut along the meridians of g handles (:func:`handles`) and along a chain of 2g - 1 paths
+    (:func:`chain`) into a disk, a net of the surface.  If the mesh is too coarse for them, it is refined, up to
+    max_refine times.
+
+    Parameters
+    ----------
+    lattice : graph.CosetGraph, HyperbolicPBCGraph or SurfaceMesh
+        A lattice, as for :func:`flag_mesh`, of genus at least 1; or a closed, simplicial mesh of its surface.
+    refine : int, default 2
+        How often to refine the flag mesh of a lattice; ignored for a mesh.
+    max_refine : int, default 2
+        How often to refine the mesh further if handles or chain do not fit.
+    roots : int, default 8
+        Passed on to :func:`handles`.
+    seed : int, default 0
+        Passed on to :func:`handles`.  The same seed gives the same net.
+
+    Returns
+    -------
+    Net
+
+    Raises
+    ------
+    ValueError
+        If the surface is a sphere, if refine or max_refine is not an integer >= 0, or as :func:`handles` does.
+    MeshTooCoarseError
+        If the handles or the chain do not fit even after max_refine refinements.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> disk = net(HyperbolicPBCGraph(7, 3, "R3.1*"))
+    >>> disk.genus, len(disk.segments), bool(np.allclose(np.hypot(*disk.xy[disk.boundary].T), 1))
+    (3, 20, True)
+    """
+    refine, max_refine = _at_least(refine, 0, "refine"), _at_least(max_refine, 0, "max_refine")
+    if isinstance(lattice, SurfaceMesh):
+        mesh = lattice
+    else:
+        mesh = flag_mesh(lattice)
+        for _ in range(refine):
+            mesh = _refine_once(mesh)
+    if mesh.genus < 1:
+        raise ValueError("[hypertiling] Error: net needs a surface of genus >= 1; this one is a sphere.")
+    for extra in range(max_refine + 1):
+        try:
+            found = handles(mesh, roots=roots, seed=seed)
+            paths = chain(mesh, found)
+            break
+        except MeshTooCoarseError:
+            if extra == max_refine:
+                raise
+            mesh = _refine_once(mesh)
+    rotation = _rotation(mesh)
+    disk, boundary, segments, side = _disk(mesh, rotation, found, paths)
+
+    # Every segment gets an arc of the circle as long as its share of the boundary, and every vertex its share of the
+    # arc: together, every vertex goes where its share of the whole boundary puts it.
+    angle = 2 * np.pi * (np.cumsum(side) - side) / side.sum()
+    lengths = mesh.lengths[mesh.tri_edges]
+    xy = floater(disk.triangles, lengths, _corner_angles(mesh.curvature, lengths), boundary,
+                 np.stack([np.cos(angle), np.sin(angle)], axis=1))
+    return Net(mesh, found, paths, disk.triangles, disk.origin, boundary, segments, xy)

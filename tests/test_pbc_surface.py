@@ -825,3 +825,244 @@ def test_sweep_homology_and_meridians_up_to_genus_10():
             found.append(str(error))
         problems += [f"{m.label} {{{m.p},{m.q}}}: {problem}" for problem in found]
     assert not problems, "\n".join(problems)
+
+
+# --- cutting open, handles, chain and net (milestone 3) --------------------------------------------------------------
+
+
+def _disk_topology(triangles):
+    """Euler characteristic and boundary loops of a triangulated surface, from its triangles alone."""
+    t = np.asarray(triangles)
+    sides = Counter(tuple(sorted(pair)) for pair in zip(t.ravel().tolist(), np.roll(t, -1, axis=1).ravel().tolist()))
+    n_vertices = len(np.unique(t))
+    chi = n_vertices - len(sides) + len(t)
+    boundary = [pair for pair, count in sides.items() if count == 1]
+    loops = _components(int(t.max()) + 1, boundary) - (int(t.max()) + 1 - len({x for pair in boundary for x in pair}))
+    return chi, loops
+
+
+@pytest.mark.parametrize("name", ["R3.1*", "square torus 4x4"])
+def test_cut_along_meridians(name):
+    """Cutting along the g meridians leaves a sphere with 2g holes, as the triangles alone tell."""
+    mesh, genus = _mesh(name, 2), LATTICES[name][1]
+    curves = _meridians(name)
+    sphere = surface.cut(mesh, np.concatenate([c.edges for c in curves]))
+    assert (sphere.origin[sphere.triangles] == mesh.triangles).all()
+    assert (np.diff(sphere.origin) >= 0).all() and len(np.unique(sphere.origin)) == len(mesh.kind)
+    copies = np.bincount(sphere.origin)
+    on = np.zeros(len(mesh.kind), dtype=bool)
+    on[np.concatenate([c.vertices for c in curves])] = True
+    assert (copies[on] == 2).all() and (copies[~on] == 1).all()
+    assert len(sphere.boundary) == 2 * genus and sphere.euler_characteristic == 2 - 2 * genus
+    assert _disk_topology(sphere.triangles) == (2 - 2 * genus, 2 * genus)
+    corner = sphere.triangles.ravel()
+    for loop in sphere.boundary:  # consecutive sides meet, and each runs along a meridian edge
+        ends = corner[loop - loop % 3 + (loop + 1) % 3]
+        assert (ends == np.roll(corner[loop], -1)).all()
+        assert on[sphere.origin[corner[loop]]].all()
+    assert _components(len(mesh.triangles), _triangles_of_edges(mesh)[~np.isin(
+        np.arange(len(mesh.edges)), np.concatenate([c.edges for c in curves]))]) == 1
+
+
+def test_cut_along_nothing():
+    mesh = _mesh("R2.1", 1)
+    same = surface.cut(mesh, [])
+    assert (same.triangles == mesh.triangles).all() and (same.origin == np.arange(len(mesh.kind))).all()
+    assert same.boundary == [] and same.euler_characteristic == mesh.euler_characteristic
+
+
+@lru_cache(maxsize=None)
+def _net(name, seed=0):
+    return surface.net(_lattice(name), seed=seed)
+
+
+def _net_problems(net):
+    """What is wrong with a net: its handles, loops, chain, disk, boundary segments and map, as a list."""
+    mesh, genus = net.mesh, net.genus
+    homology, links = surface.tree_cotree(mesh), _links(mesh.triangles)
+    curves = [h.meridian for h in net.handles]
+    problems = _meridian_problems(mesh, homology, links, curves)
+    on_meridian = {x: k for k, c in enumerate(curves) for x in c.vertices.tolist()}
+    number = {tuple(sorted(pair)): k for k, pair in enumerate(mesh.edges.tolist())}
+
+    # the loops: simple, across their own meridian once from right to left, away from the other curves
+    for k, h in enumerate(net.handles):
+        loop, m = h.loop.vertices.tolist(), h.meridian.vertices.tolist()
+        if len(set(loop)) != len(loop) or [on_meridian.get(x) for x in loop if x in on_meridian] != [k]:
+            problems.append(f"loop {k} is not simple or does not meet its meridian once, at its start")
+            continue
+        if h.loop.edges.tolist() != _walk_edges(mesh, loop):
+            problems.append(f"the edges of loop {k} do not join its vertices")
+        y = m.index(loop[0])
+        left = _left_turn(links, m[y - 1], loop[0], m[(y + 1) % len(m)])
+        if loop[1] not in left or loop[-1] in left:
+            problems.append(f"loop {k} does not cross its meridian from right to left")
+        if [_intersection(links, loop, c.vertices.tolist()) for c in curves] != [int(j == k) for j in range(genus)]:
+            problems.append(f"loop {k} has the wrong intersection numbers with the meridians")
+        others = set().union(*(c.vertices.tolist() for j, c in enumerate(curves) if j != k),
+                             *(g.loop.vertices.tolist() for j, g in enumerate(net.handles) if j != k))
+        if others & ({x for v in loop[1:] for x in links[v]} | set(loop[1:])):
+            problems.append(f"loop {k} comes closer than two edges to another meridian or loop")
+
+    # the chain: holes in pairs, paths between the right holes, the spine crossing each meridian at one vertex
+    holes, paths = net.chain.holes, net.chain.paths
+    if sorted(map(tuple, holes.tolist())) != [(k, s) for k in range(genus) for s in (0, 1)] or (
+            holes[0::2, 0] != holes[1::2, 0]).any():
+        problems.append(f"the holes {holes.tolist()} do not come in pairs")
+    for j, path in enumerate(paths):
+        v = path.vertices.tolist()
+        if path.edges.tolist() != [number[tuple(sorted(pair))] for pair in zip(v[:-1], v[1:])]:
+            problems.append(f"the edges of path {j} do not join its vertices")
+        if on_meridian.get(v[0]) != holes[j, 0] or on_meridian.get(v[-1]) != holes[j + 1, 0] or any(
+                x in on_meridian for x in v[1:-1]):
+            problems.append(f"path {j} does not run from meridian to meridian through the middle")
+        if j % 2 == 0 and set(v[:-1]) != set(net.handles[holes[j, 0]].loop.vertices.tolist()):
+            problems.append(f"path {j} is not the loop of its handle")
+        if j % 2 == 1 and j + 2 < len(paths) and v[-1] != paths[j + 2].vertices[0]:
+            problems.append(f"the chain does not cross meridian {holes[j + 1, 0]} at one vertex")
+    inner = [set(p.vertices[1:-1].tolist()) for p in paths]
+    if sum(map(len, inner)) != len(set().union(*inner)):
+        problems.append("two paths of the chain meet")
+
+    # the disk: a triangulated disk whose corners are copies of those of the mesh
+    if not (net.origin[net.triangles] == mesh.triangles).all():
+        problems.append("the triangles of the disk are not those of the mesh")
+    if _disk_topology(net.triangles) != (1, 1):
+        problems.append(f"the cut leaves Euler characteristic and boundary loops {_disk_topology(net.triangles)}")
+
+    # the boundary: segments in the order of segment_labels; both sides of a path are copies of it
+    labels, ends = net.labels, np.append(net.segments, len(net.boundary))
+    loop = np.append(net.boundary, net.boundary[0])
+    pieces = [net.origin[loop[ends[s]:ends[s + 1] + 1]].tolist() for s in range(len(labels))]
+    if len(labels) != 8 * genus - 4:
+        problems.append(f"{len(labels)} segments")
+    for (kind, index, part), piece in zip(labels, pieces):
+        if kind == "path" and piece != (paths[index].vertices.tolist()[::1 if part == "left" else -1]):
+            problems.append(f"the {part} side of path {index} is not a copy of it")
+        if kind == "hole" and any(on_meridian.get(x) != holes[index, 0] for x in piece):
+            problems.append(f"hole {index} runs off its meridian")
+
+    # the map: onto the unit circle counterclockwise, every triangle positive, and they fill the polygon
+    xy = net.xy
+    angle = np.unwrap(np.arctan2(xy[net.boundary, 1], xy[net.boundary, 0]))
+    if not np.allclose(np.hypot(*xy[net.boundary].T), 1) or not (np.diff(angle) > 0).all() or not np.isclose(
+            angle[-1] - angle[0], 2 * np.pi, atol=0.1):
+        problems.append("the boundary does not go once counterclockwise around the unit circle")
+    p = xy[net.triangles]
+    u, v = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    area = (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]) / 2
+    polygon = xy[net.boundary]
+    shoelace = (polygon[:, 0] * np.roll(polygon[:, 1], -1) - np.roll(polygon[:, 0], -1) * polygon[:, 1]).sum() / 2
+    if not (area > 0).all() or not np.isclose(area.sum(), shoelace, rtol=1e-9):
+        problems.append("the map folds")
+    return problems
+
+
+NETS = ["square torus 4x4", "hexagonal torus {6,3}", "R2.1", "R3.1*", "R3.1", "R4.2", "R4.6"]
+
+
+@pytest.mark.parametrize("name", NETS)
+def test_net(name):
+    net = _net(name)
+    assert net.genus == LATTICES[name][1]
+    assert _net_problems(net) == []
+
+
+def test_net_is_deterministic():
+    a, b = _net("R2.1"), surface.net(_lattice("R2.1"))
+    for x, y in zip((a.triangles, a.origin, a.boundary, a.segments, a.xy), (b.triangles, b.origin, b.boundary,
+                                                                            b.segments, b.xy)):
+        np.testing.assert_array_equal(x, y)
+    assert _net_problems(_net("R2.1", seed=1)) == []
+
+
+def test_net_of_a_mesh_and_of_a_pbc_graph():
+    mesh = _mesh("R3.1*", 2)
+    a, b = surface.net(mesh), surface.net(HyperbolicPBCGraph(7, 3, "R3.1*"))
+    assert a.mesh is mesh
+    np.testing.assert_array_equal(a.xy, b.xy)
+
+
+def test_net_refines_a_coarse_mesh():
+    """R3.5 refined once has no room for its handles; net refines it on its own, but not beyond max_refine."""
+    net = surface.net(_lattice("R3.5"), refine=1)
+    assert len(net.mesh.triangles) > len(_mesh("R3.5", 1).triangles)
+    assert _net_problems(net) == []
+    with pytest.raises(surface.MeshTooCoarseError):
+        surface.net(_lattice("R3.5"), refine=1, max_refine=0)
+
+
+def test_net_rejects():
+    with pytest.raises(ValueError, match="genus >= 1; this one is a sphere"):
+        surface.net(_lattice("cube {4,3}"))
+    with pytest.raises(ValueError, match="refine must be an integer >= 0"):
+        surface.net(_lattice("R2.1"), refine=-1)
+    with pytest.raises(ValueError, match="simplicial mesh"):
+        surface.handles(_mesh("R2.3", 0))
+    with pytest.raises(ValueError, match="the 2 handles of a mesh of genus 2"):
+        surface.chain(_mesh("R2.1", 2), [])
+
+
+def test_segment_labels():
+    for genus in range(1, 6):
+        labels = surface.segment_labels(genus)
+        assert len(labels) == 8 * genus - 4
+        assert Counter(kind for kind, _, _ in labels) == {"hole": 4 * genus - 2, "path": 4 * genus - 2}
+        assert sorted(label for label in labels if label[0] == "path") == sorted(
+            ("path", j, side) for j in range(2 * genus - 1) for side in ("left", "right"))
+
+
+def test_floater_needs_a_convex_boundary_in_order():
+    square = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+    side = np.array([[1, 0.5 ** 0.5, 0.5 ** 0.5]] * 4)
+    angles = surface._corner_angles(0, side)
+    clockwise = [[0, 0], [0, 1], [1, 1], [1, 0]]
+    with pytest.raises(ValueError, match="area <= 0"):
+        surface.floater(square, side, angles, [0, 1, 2, 3], clockwise)
+
+
+def test_corner_angles_add_up():
+    """The angles of a flag triangle are pi/p, pi/2 and pi/q in every geometry."""
+    for name in ("cube {4,3}", "square torus 3x3", "R3.1*"):
+        mesh = _mesh(name, 0)
+        n, p, q, _, _ = _sizes(_lattice(name))
+        angles = surface._corner_angles(mesh.curvature, mesh.lengths[mesh.tri_edges])
+        np.testing.assert_allclose(np.sort(angles[0]), np.sort([np.pi / p, np.pi / 2, np.pi / q]), atol=1e-9)
+
+
+def test_plot_net():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from hypertiling.graphics.pbc3d import plot_net
+
+    net = _net("R2.1")
+    ax = plot_net(net)
+    assert len(ax.lines) == len(net.labels) and len(ax.texts) == 4 * net.genus - 2
+    n = len(_lattice("R2.1").nbrs)
+    plot_net(net, site_values=np.arange(n), labels=False)
+    with pytest.raises(ValueError, match="one value for each of the 16 sites"):
+        plot_net(net, site_values=np.arange(3))
+    plt.close("all")
+
+
+# Simple lattices of genus <= 10 whose handles do not fit even at refine 4: few, large sites.  R10.16 fits at
+# refine 5; the others stop at the same number of handles however fine the mesh, so the greedy order is to blame.
+NETS_TOO_COARSE = {"R9.17", "R10.13", "R10.14", "R10.16"}
+
+
+@pytest.mark.slow
+def test_sweep_nets_up_to_genus_10():
+    """Every simple lattice of genus <= 10 gets a net (about 10 minutes), except the known ones."""
+    items = sorted((m for maps in conder._index().values() for m in maps if m.multiplicity == 1 and m.genus <= 10),
+                   key=lambda m: (m.genus, m.sites, m.label))
+    problems = []
+    for m in items:
+        try:
+            found = _net_problems(surface.net(graph.map_graph(m)))
+            if m.label in NETS_TOO_COARSE:
+                found.append("now fits: take it off NETS_TOO_COARSE")
+        except surface.MeshTooCoarseError as error:
+            found = [] if m.label in NETS_TOO_COARSE else [str(error)]
+        problems += [f"{m.label} {{{m.p},{m.q}}}: {problem}" for problem in found]
+    assert not problems, "\n".join(problems)

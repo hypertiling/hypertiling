@@ -1,7 +1,8 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: milestones 0–2 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
-`homology_class`, `meridians`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices
+Status: milestones 0–3 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`; `plot_net` in
+`src/hypertiling/graphics/pbc3d.py`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices
 (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
 
 ## 1. What `hypertiling.pbc` already provides
@@ -134,6 +135,46 @@ As built:
 * Record D's boundary as an ordered list of labelled segments (hole arc or chain side), with the arc-length
   fraction of every vertex. Choose the pair order and A vs B greedily, to keep the chain short.
 
+As built (milestone 3). The chain as planned above does not work beyond small genus, so the cut is built
+differently:
+
+* **Why the plan failed.** With the meridians of §4.3 fixed first, the shortest loop from A_k to B_k of one handle
+  crosses the loops of others (R10.16: 24 of 45 pairs). Greedy paths then have to wind around everything built so
+  far, hug it at one vertex distance, and close off room at the vertex level. The plain greedy chain of §4.4 fails
+  for 44 of the 80 simple lattices of genus ≤ 10 at refine 2, and still for many at refine 3 (with or without the
+  twin and window rules below, soft or hard 1-rings, spine first or interleaved, loops first).
+* **Handles** (`handles`). Meridians are found one at a time as in §4.3, each followed at once by its loop: the
+  shortest closed curve that crosses it once (from right to left) through one of 12 evenly spaced vertices, in the
+  mesh cut along the meridians so far, off the other meridians, the loops and their 1-rings. The next meridian keeps
+  off the loops and their 1-rings too. A handle is accepted only if the Z2 classes of the closed walks through the
+  free vertices keep rank 2(g − k) after k handles; otherwise the next candidate (another tree's meridian, a longer
+  loop) is tried. Without this check, the 1-rings of a handle can pinch off the room of a later one (R10.16: rank
+  10 → 7 in one step) and the last meridian has nowhere to go. `meridians` stays as it was (same output).
+* **Chain** (`chain`). The paths A_k → B_k are the loops. The paths B_k → A_{k+1} form one *spine*: greedy, nearest
+  unvisited meridian, every handle tried as the first, shortest total kept. The spine arrives at A_{k+1} at a vertex x
+  and leaves B_{k+1} from the other copy of x, and x lies in the middle third of the meridian counted from the loop's
+  crossing. With both, the identification of A_k and B_k is the untwisted one of a planar arch, A(θ) ↔ B(π − θ),
+  exactly for the middle handles and nearly for the first and last: §4.7 should then find (almost) no twist. If no
+  spine fits, the window and twin rules are dropped, then the 1-rings become a penalty instead of a ban.
+* **Disk** (`cut`, `net`). `cut` splits every vertex into one copy per wedge between cut edges; the boundary loops
+  are walked from the triangle sides along cut edges. `net` cuts along meridians and chain, checks χ = 1 and one
+  boundary loop, and labels the boundary in the order `segment_labels(g)` gives (8g − 4 segments: A_1 whole, path
+  sides and the left arcs on the way up to B_g, B_g whole, right sides and arcs back), asserting that order.
+* **Floater** (`floater`). Mean-value weights from the intrinsic (hyperbolic) angles and lengths, sparse LU, every
+  triangle area checked > 0. For the net the boundary goes onto the unit circle by arc length; §4.6 replaces this
+  by the intervals of D_ref. The tests also check that the areas add up to the boundary polygon's (no folds).
+* **Refinement.** `net(lattice, refine=2, max_refine=2)` refines once more whenever handles or chain do not fit, up
+  to refine 4. Lattices with few large sites (big q, e.g. {6,12}, {4,16}) need it: the full cut graph is about twice
+  as long as the meridians alone (genus 10: ~150 in an area of 113).
+* **Results** (simple lattices of genus ≤ 10): 76 of 80 get a net, all 38 of genus ≤ 8 among them. Final level:
+  refine 2 for 30, refine 3 for 27, refine 4 for 19. Up to genus 8 a net takes under 1 s at refine 2 and up to
+  12 s at refine 4. Some genus 9–10 lattices need refine 4 (up to 88k vertices, 10–40 s). 21 of the 76 needed the
+  relaxed chain. Not fitting at refine 4: R9.17, R10.13, R10.14 ({6,6}-like, few large sites) stop at the same
+  number of handles even at refine 5, so the greedy handle order is the limit there, not resolution (next step:
+  backtrack over earlier handles). R10.16 fits at refine 5 (78k vertices, 30 s). The slow test
+  `test_sweep_nets_up_to_genus_10` keeps these four as known failures.
+* `plot_net` lives in `graphics/pbc3d.py` (as `pbc_integration_plan.md` asks), not in `pbc/plot3d.py`.
+
 ### 4.5 Reference surface (depends only on g; cache it)
 
 * Unit sphere with 2g round holes of angular radius ρ on the equator, A_i next to B_i. The chain runs
@@ -193,8 +234,8 @@ As built:
 * `SurfaceEmbedding` (NamedTuple): `site_xyz (n,3)`, `edges` [(c, d, polyline xyz)], `surface` (vertices,
   triangles, site of each triangle), `tubes`, `meridians` (for overlays), `net` (disk coordinates and
   boundary labels), `genus`.
-* `src/hypertiling/pbc/plot3d.py`: `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True,
-  backend="plotly")` and `plot_net(emb)`.
+* `src/hypertiling/graphics/pbc3d.py` (moved there from `pbc/plot3d.py`, see `pbc_integration_plan.md`):
+  `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, backend="plotly")` and `plot_net(net)` (done).
 * `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`.
 * `pyproject.toml`: add an optional extra `plot3d = ["plotly"]`. Import plotly lazily, with a clear error
   when it is missing.
@@ -222,7 +263,7 @@ As built:
    matplotlib and plotly 7.2.0. Still declare the `plot3d` extra (§5) for other users.
 1. Flag mesh, refinement and polylines; tests on tori and menu items. Done.
 2. Tree–cotree and meridians. Done.
-3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net).
+3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net). Done, see "As built" in §4.4.
 4. Reference surface, Floater maps and composition → the sphere part with holes.
 5. Handles and the curves on them; the end-to-end rotation-system test.
 6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2).
@@ -234,7 +275,7 @@ As built:
 * **Uneven spacing** (Tutte/Floater crowding): use mean-value weights from intrinsic lengths, tune the
   boundary intervals, then relax in milestone 7. This affects looks, not correctness.
 * **Cut search fails on a coarse mesh:** refine and retry (bounded number of times), then fail with a
-  clear message.
+  clear message. Built into `net`; see §4.4 "As built" for which lattices still fail and how slow refine 4 is.
 * **Handle twist:** short meridians and the least-twist lift keep it small. An edge may still wind once
   around a handle, and then that is simply its topology.
 * **Large genus:** the equator gets crowded, which a multi-row layout fixes. Beyond g ≈ 10–15 or a few
