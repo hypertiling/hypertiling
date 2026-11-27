@@ -14,6 +14,7 @@ import numpy as np
 from hypertiling.pbc import pbc_menu
 from hypertiling.pbc.conder import conder_maps
 from hypertiling.pbc.graph import _other_sides, adjacency_matrix, map_graph
+from hypertiling.pbc.surface import gf2_rank
 
 
 def pbc_graph(p, q, sites=None, simple=True):
@@ -48,19 +49,6 @@ def demo():
         rows = np.unique(A.sum(axis=1))
         print(f"{{{p},{q}}} {m.label:9} genus {m.genus:3}  {m.sites:5} sites  row sums {rows}  "
               f"built in {seconds:.3f} s")
-
-
-def gf2_rank(rows):
-    """Rank over GF(2) of a matrix whose rows are Python ints used as bit vectors."""
-    pivots, rank = {}, 0
-    for r in rows:
-        while r:
-            top = r.bit_length() - 1
-            if top not in pivots:
-                pivots[top], rank = r, rank + 1
-                break
-            r ^= pivots[top]
-    return rank
 
 
 def surface_counts(lattice):

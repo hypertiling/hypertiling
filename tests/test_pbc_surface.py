@@ -8,13 +8,22 @@ site and a single corner, so their flag meshes have two edges between the same t
 The meshes are checked against the lattice (counts, corners, the numbering of triangles, edges and polylines), as
 closed, consistently oriented surfaces (also with helpers here that know nothing of edge numbers), and for their
 intrinsic geometry: the flag triangle has the angles pi/p, pi/2 and pi/q, and the areas of the triangles add up to
-that of the surface (Gauss-Bonnet).  The sweep over all simple lattices of genus up to 10 is marked slow.
+that of the surface (Gauss-Bonnet).
+
+The tree-cotree decomposition is checked for its trees and its loops, and its homology classes against intersection
+numbers that the helpers here count on their own: a closed walk pushed off to its left crosses the edges in its left
+turns, and the parity of its crossings with another walk is their intersection number.  The intersection form of the
+2g fundamental cycles must have rank 2g.  The meridians must be simple, apart from each other, off the sites, across
+the polylines, Z2-independent and together non-separating.  The sweeps over all simple lattices of genus up to 10 are
+marked slow.
 """
 from collections import Counter, defaultdict
 from functools import lru_cache
 
 import numpy as np
 import pytest
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components, shortest_path
 
 from hypertiling import util
 from hypertiling.pbc import HyperbolicPBCGraph, conder, graph, surface
@@ -456,5 +465,363 @@ def test_sweep_simple_lattices_up_to_genus_10():
             found.append(f"genus {mesh.genus}")
         if _total_area(mesh) != pytest.approx(4 * np.pi * (m.genus - 1), rel=1e-10):
             found.append(f"area {_total_area(mesh)}")
+        problems += [f"{m.label} {{{m.p},{m.q}}}: {problem}" for problem in found]
+    assert not problems, "\n".join(problems)
+
+
+# --- homology: helpers that know nothing of the module's trees and rotations ----------------------------------------
+
+
+@lru_cache(maxsize=None)
+def _homology(name, times):
+    return surface.tree_cotree(_mesh(name, times))
+
+
+@lru_cache(maxsize=None)
+def _mesh_links(name, times):
+    """_links of a simplicial mesh, cached: links[u][v] is the neighbour of u after v, counterclockwise."""
+    return _links(_mesh(name, times).triangles)
+
+
+def _components(n_nodes, pairs):
+    """The number of connected components of the graph on n_nodes nodes with the edges in pairs."""
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    adjacency = csr_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n_nodes, n_nodes))
+    return connected_components(adjacency, directed=False)[0]
+
+
+def _triangles_of_edges(mesh):
+    """For every edge, the two triangles that have it as a side."""
+    return (np.argsort(mesh.tri_edges.ravel(), kind="stable") // 3).reshape(-1, 2)
+
+
+def _fundamental_cycle(mesh, parent, edge):
+    """The cycle that an edge outside a tree closes in it, as the list of its vertices in order.
+
+    parent[v] is the edge from v to its parent, -1 at the root.  Both ends of the edge climb to the root, and the
+    cycle runs from one end up to the first vertex the two paths share and down to the other end.
+    """
+    def climb(v):
+        path = [int(v)]
+        while parent[path[-1]] >= 0:
+            path.append(int(mesh.edges[parent[path[-1]]].sum()) - path[-1])
+        return path
+
+    up_u, up_v = climb(mesh.edges[edge, 0]), climb(mesh.edges[edge, 1])
+    meet = next(x for x in up_v if x in set(up_u))
+    return up_u[:up_u.index(meet) + 1] + up_v[:up_v.index(meet)][::-1]
+
+
+def _walk_edges(mesh, cycle):
+    """The edges between consecutive vertices of a closed walk on a simplicial mesh, the last back to the first."""
+    number = {tuple(sorted(pair)): k for k, pair in enumerate(mesh.edges.tolist())}
+    return [number[tuple(sorted((cycle[k], cycle[(k + 1) % len(cycle)])))] for k in range(len(cycle))]
+
+
+def _left_turn(links, before, x, after):
+    """The neighbours of x strictly between after and before, counterclockwise from after: on the left of a walk
+    that comes from before into x and goes on to after."""
+    turn, y = [], links[x][after]
+    while y != before:
+        turn.append(y)
+        y = links[x][y]
+    return turn
+
+
+def _pushed_left(links, cycle):
+    """The edges, as sorted pairs of vertices, that a closed walk crosses when pushed off to its left, with counts."""
+    crossed = Counter()
+    for k, x in enumerate(cycle):
+        for y in _left_turn(links, cycle[k - 1], x, cycle[(k + 1) % len(cycle)]):
+            crossed[tuple(sorted((x, y)))] += 1
+    return crossed
+
+
+def _intersection(links, a, b):
+    """The Z2 intersection number of two closed walks (lists of vertices) on a simplicial mesh: how often a runs along
+    an edge that b crosses when pushed off to its left, mod 2."""
+    crossed = _pushed_left(links, b)
+    return sum(crossed[tuple(sorted((a[k], a[(k + 1) % len(a)])))] for k in range(len(a))) % 2
+
+
+def _form(links, cycles):
+    """The matrix of the intersection numbers of closed walks with each other."""
+    return np.array([[_intersection(links, a, b) for b in cycles] for a in cycles], dtype=np.int64).reshape(
+        len(cycles), len(cycles))
+
+
+def test_intersection_helpers():
+    """On the 4 x 4 square torus, two loops around different ways meet once, and parallel loops never."""
+    name, times = "square torus 4x4", 2
+    mesh, links = _mesh(name, times), _mesh_links(name, times)
+    homology = _homology(name, times)
+    a, b = (_fundamental_cycle(mesh, homology.tree, e) for e in homology.leftover)
+    assert _intersection(links, a, b) == _intersection(links, b, a) == 1
+    assert _intersection(links, a, a) == _intersection(links, b, b) == 0
+    ring = [min(links[0])]  # the neighbours of vertex 0, counterclockwise: a loop that bounds
+    while len(ring) < len(links[0]):
+        ring.append(links[0][ring[-1]])
+    assert _intersection(links, a, ring) == _intersection(links, ring, b) == 0
+
+
+# --- gf2_rank ----------------------------------------------------------------------------------------------------
+
+
+def test_gf2_rank():
+    assert surface.gf2_rank([]) == 0
+    assert surface.gf2_rank([0, 0]) == 0
+    assert surface.gf2_rank([0b011, 0b110, 0b101]) == 2
+    assert surface.gf2_rank([1 << 100, (1 << 100) | 1, 1]) == 2
+    assert surface.gf2_rank(np.eye(5, dtype=bool)) == 5
+    assert surface.gf2_rank(np.zeros((3, 0), dtype=bool)) == 0
+    assert surface.gf2_rank([[1, 1], [1, 1]]) == 1
+    assert surface.gf2_rank(np.array([[2, 0], [0, 3]])) == 1  # entries count mod 2
+    assert surface.gf2_rank(np.kron(np.eye(3, dtype=int), [[0, 1], [1, 0]])) == 6  # the intersection form of genus 3
+
+
+# --- tree-cotree -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("times", [0, 2])
+@by_lattice
+def test_tree_cotree_splits_the_edges(name, times):
+    """A breadth-first tree of the vertices, one of the triangles across the other edges, and 2g edges left over."""
+    mesh, homology, genus = _mesh(name, times), _homology(name, times), LATTICES[name][1]
+    n_vertices, n_edges, n_triangles = len(mesh.kind), len(mesh.edges), len(mesh.triangles)
+    tree, cotree = homology.tree, homology.cotree
+    assert tree.shape == (n_vertices,) and cotree.shape == (n_triangles,)
+    assert tree[0] == cotree[0] == -1 and (tree[1:] >= 0).all() and (cotree[1:] >= 0).all()
+    tree_edges, cotree_edges = tree[1:], cotree[1:]
+    assert sorted(tree_edges.tolist() + cotree_edges.tolist() + homology.leftover.tolist()) == list(range(n_edges))
+    assert homology.leftover.tolist() == sorted(homology.leftover.tolist()) and len(homology.leftover) == 2 * genus
+
+    # the tree: every vertex hangs from a neighbour one step closer to vertex 0
+    ends = mesh.edges[tree_edges]
+    below = np.arange(1, n_vertices)
+    assert ((ends[:, 0] == below) | (ends[:, 1] == below)).all()
+    above = ends.sum(axis=1) - below
+    hops = shortest_path(csr_matrix((np.ones(n_edges), (mesh.edges[:, 0], mesh.edges[:, 1])),
+                                    shape=(n_vertices, n_vertices)), directed=False, unweighted=True, indices=0)
+    assert (hops[above] == hops[below] - 1).all()
+    assert _components(n_vertices, ends) == 1
+
+    # the cotree: likewise for the triangles, which border each other across the edges that are not in the tree
+    faces = _triangles_of_edges(mesh)
+    across = np.ones(n_edges, dtype=bool)
+    across[tree_edges] = False
+    pairs = faces[across]
+    hops = shortest_path(csr_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(n_triangles,) * 2),
+                         directed=False, unweighted=True, indices=0)
+    low = np.arange(1, n_triangles)
+    sides = faces[cotree_edges]
+    assert ((sides[:, 0] == low) | (sides[:, 1] == low)).all()
+    assert (hops[sides.sum(axis=1) - low] == hops[low] - 1).all()
+    assert _components(n_triangles, sides) == 1
+
+
+@pytest.mark.parametrize("times", [0, 2])
+@by_lattice
+def test_tree_cotree_loops(name, times):
+    """Loop δ_j crosses its leftover edge and runs through the cotree: a closed cycle of triangles."""
+    mesh, homology, genus = _mesh(name, times), _homology(name, times), LATTICES[name][1]
+    mask = homology.mask
+    assert mask.shape == (len(mesh.edges), 2 * genus) and mask.dtype == bool
+    assert not mask[homology.tree[1:]].any()
+    assert (mask[homology.leftover] == np.eye(2 * genus, dtype=bool)).all()
+    crossings = mask[mesh.tri_edges].sum(axis=1)  # how many sides of each triangle each loop crosses
+    assert np.isin(crossings, [0, 2]).all()  # in and out again: the masks are cocycles
+    faces = _triangles_of_edges(mesh)
+    for j in range(2 * genus):
+        crossed, visited = np.flatnonzero(mask[:, j]), np.flatnonzero(crossings[:, j] == 2)
+        assert len(crossed) == len(visited)  # a single cycle of triangles ...
+        renumber = {t: k for k, t in enumerate(visited.tolist())}
+        assert _components(len(visited), [[renumber[t] for t in pair] for pair in faces[crossed].tolist()]) == 1
+
+
+@by_lattice
+def test_homology_classes(name):
+    """The fundamental cycles have the unit classes and an intersection form of rank 2g, and every vertex link has
+    the class zero."""
+    mesh, homology, links, genus = _mesh(name, 2), _homology(name, 2), _mesh_links(name, 2), LATTICES[name][1]
+    cycles = [_fundamental_cycle(mesh, homology.tree, e) for e in homology.leftover]
+    classes = [surface.homology_class(homology, _walk_edges(mesh, cycle)) for cycle in cycles]
+    assert (np.reshape(classes, (2 * genus, 2 * genus)) == np.eye(2 * genus, dtype=bool)).all()
+    form = _form(links, cycles)
+    assert (form == form.T).all() and not form.diagonal().any()
+    assert surface.gf2_rank(form) == 2 * genus
+
+    count = np.zeros((len(mesh.kind), 2 * genus), dtype=np.int64)  # the link of u: the side opposite u in each triangle
+    for i in range(3):
+        np.add.at(count, mesh.triangles[:, i], homology.mask[mesh.tri_edges[:, (i + 1) % 3]])
+    assert not (count % 2).any()
+    assert not surface.homology_class(homology, []).any()
+
+
+def test_tree_cotree_of_a_sphere_and_a_torus():
+    homology = _homology("cube {4,3}", 2)
+    assert homology.leftover.shape == (0,) and homology.mask.shape == (len(_mesh("cube {4,3}", 2).edges), 0)
+    mesh, links = _mesh("hexagonal torus {6,3}", 2), _mesh_links("hexagonal torus {6,3}", 2)
+    homology = _homology("hexagonal torus {6,3}", 2)
+    a, b = (_fundamental_cycle(mesh, homology.tree, e) for e in homology.leftover)
+    assert _intersection(links, a, b) == 1
+
+
+def _two_disjoint_tetrahedra():
+    mesh = _mesh("tetrahedron {3,3}", 0)
+    n_vertices, n_edges = len(mesh.kind), len(mesh.edges)
+    return mesh._replace(triangles=np.concatenate([mesh.triangles, mesh.triangles + n_vertices]),
+                         tri_edges=np.concatenate([mesh.tri_edges, mesh.tri_edges + n_edges]),
+                         edges=np.concatenate([mesh.edges, mesh.edges + n_vertices]),
+                         kind=np.concatenate([mesh.kind, mesh.kind]))
+
+
+def test_tree_cotree_rejects_broken_meshes():
+    with pytest.raises(ValueError, match="closed, oriented mesh: the triangles around 1 of the 27 vertices"):
+        surface.tree_cotree(_two_tetrahedra_sharing_a_vertex())
+    with pytest.raises(ValueError, match="needs a connected mesh"):
+        surface.tree_cotree(_two_disjoint_tetrahedra())
+
+
+def test_tree_cotree_of_a_hyperbolic_pbc_graph():
+    g = HyperbolicPBCGraph(7, 3, "R3.1*")
+    for a, b in zip(surface.tree_cotree(surface.flag_mesh(g)), _homology("R3.1*", 0)):
+        np.testing.assert_array_equal(a, b)
+
+
+# --- meridians -----------------------------------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=None)
+def _meridians(name, seed=0):
+    return surface.meridians(_mesh(name, 2), _homology(name, 2), seed=seed)
+
+
+def _meridian_problems(mesh, homology, links, curves):
+    """What is wrong with the meridians of a simplicial mesh, as a list."""
+    genus, problems = mesh.genus, []
+    if len(curves) != genus:
+        return [f"{len(curves)} meridians on a surface of genus {genus}"]
+    on_polyline = set(mesh.polyline_edges.ravel().tolist())
+    along = {}  # the vertices before and after a vertex inside a polyline
+    for row in mesh.polylines.tolist():
+        for k in range(1, len(row) - 1):
+            along[row[k]] = (row[k - 1], row[k + 1])
+    cycles = []
+    for i, curve in enumerate(curves):
+        cycle, edges = curve.vertices.tolist(), curve.edges.tolist()
+        cycles.append(cycle)
+        if len(cycle) != len(edges) or len(set(cycle)) != len(cycle) or len(cycle) < 3:
+            problems.append(f"meridian {i} is not a simple cycle")
+            continue
+        if any(sorted(mesh.edges[e].tolist()) != sorted([cycle[k], cycle[(k + 1) % len(cycle)]])
+               for k, e in enumerate(edges)):
+            problems.append(f"the edges of meridian {i} do not join its consecutive vertices")
+        if (mesh.kind[curve.vertices] == SITE).any():
+            problems.append(f"meridian {i} runs through a site")
+        if on_polyline & set(edges):
+            problems.append(f"meridian {i} runs along a polyline")
+        if not np.isclose(curve.length, mesh.lengths[curve.edges].sum(), rtol=1e-12):
+            problems.append(f"meridian {i} has length {curve.length}")
+        if not (curve.homology == surface.homology_class(homology, curve.edges)).all():
+            problems.append(f"meridian {i} has the wrong class")
+        for k, x in enumerate(cycle):  # crossing a polyline: one of its two neighbours on either side
+            if x in along:
+                left = _left_turn(links, cycle[k - 1], x, cycle[(k + 1) % len(cycle)])
+                if sum(y in left for y in along[x]) != 1:
+                    problems.append(f"meridian {i} touches a polyline at vertex {x} without crossing it")
+    for i, a in enumerate(cycles):
+        for j, b in enumerate(cycles[:i]):
+            near = set(b) | {y for x in b for y in links[x]}
+            if near & set(a):
+                problems.append(f"meridians {j} and {i} come closer than two edges")
+    if curves and surface.gf2_rank([curve.homology for curve in curves]) != genus:
+        problems.append("the classes of the meridians are not independent")
+    cut = np.ones(len(mesh.edges), dtype=bool)
+    for curve in curves:
+        cut[curve.edges] = False
+    if _components(len(mesh.triangles), _triangles_of_edges(mesh)[cut]) != 1:
+        problems.append("the meridians separate the surface")
+
+    # the classes against intersection numbers: <meridian, c_k> from the classes and the form of the c_k
+    fundamental = [_fundamental_cycle(mesh, homology.tree, e) for e in homology.leftover]
+    form = _form(links, fundamental)
+    for i, (curve, cycle) in enumerate(zip(curves, cycles)):
+        counted = [_intersection(links, cycle, c) for c in fundamental]
+        if counted != ((curve.homology.astype(np.int64) @ form) % 2).tolist():
+            problems.append(f"the class of meridian {i} does not give its intersection numbers")
+    return problems
+
+
+@by_lattice
+def test_meridians(name):
+    mesh = _mesh(name, 2)
+    assert _meridian_problems(mesh, _homology(name, 2), _mesh_links(name, 2), _meridians(name)) == []
+
+
+@pytest.mark.parametrize("name", ["R2.1", "R4.6", "square torus 3x3"])
+def test_meridians_of_other_seeds(name):
+    mesh, homology = _mesh(name, 2), _homology(name, 2)
+    assert _meridian_problems(mesh, homology, _mesh_links(name, 2), _meridians(name, seed=1)) == []
+    for a, b in zip(_meridians(name), surface.meridians(mesh, homology)):  # the same seed, the same curves
+        for x, y in zip(a, b):
+            np.testing.assert_array_equal(x, y)
+
+
+def test_meridians_are_short():
+    """The 4 x 4 square torus with edges of length 1 has loops of length 4 around it, and none shorter."""
+    (curve,) = _meridians("square torus 4x4")
+    assert curve.length == pytest.approx(4)
+
+
+def test_meridians_of_a_sphere():
+    assert surface.meridians(_mesh("icosahedron {3,5}", 1)) == []
+
+
+def test_meridians_left_turns():
+    """surface._left_turn agrees with the left turns that the helpers here find from the triangles alone."""
+    mesh, links = _mesh("R3.1*", 2), _mesh_links("R3.1*", 2)
+    rotation, side_edge = surface._rotation(mesh), mesh.tri_edges.ravel()
+    for curve in _meridians("R3.1*"):
+        cycle, edges = curve.vertices.tolist(), curve.edges
+        for k, x in enumerate(cycle):
+            sides = surface._left_turn(mesh, rotation, x, edges[k - 1], edges[k])
+            ends = mesh.edges[side_edge[sides]]
+            assert (ends == x).any(axis=1).all()
+            assert (ends.sum(axis=1) - x).tolist() == _left_turn(links, cycle[k - 1], x, cycle[(k + 1) % len(cycle)])
+
+
+def test_meridians_need_room():
+    """R3.5 refined once has no room for three meridians that keep apart, but refined twice it has."""
+    with pytest.raises(surface.MeshTooCoarseError, match=r"found only \d of the 3 meridians that keep apart; refine"):
+        surface.meridians(_mesh("R3.5", 1))
+
+
+def test_meridians_reject():
+    with pytest.raises(ValueError, match="simplicial mesh, such as a flag mesh refined once: two edges join"):
+        surface.meridians(_mesh("R2.3", 0))
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="roots must be an integer >= 1"):
+            surface.meridians(_mesh("R2.1", 2), roots=bad)
+    with pytest.raises(ValueError, match="homology does not belong to this mesh"):
+        surface.meridians(_mesh("R2.1", 2), _homology("R2.1", 0))
+
+
+# --- every simple lattice of genus up to 10 ---------------------------------------------------------------------
+
+
+@pytest.mark.slow
+def test_sweep_homology_and_meridians_up_to_genus_10():
+    items = sorted((m for maps in conder._index().values() for m in maps if m.multiplicity == 1 and m.genus <= 10),
+                   key=lambda m: (m.genus, m.sites, m.label))
+    problems = []
+    for m in items:
+        mesh = surface.refine(surface.flag_mesh(graph.map_graph(m)), 2)
+        homology, links = surface.tree_cotree(mesh), _links(mesh.triangles)
+        rank = surface.gf2_rank(_form(links, [_fundamental_cycle(mesh, homology.tree, e) for e in homology.leftover]))
+        found = [] if rank == 2 * m.genus else [f"the fundamental cycles have an intersection form of rank {rank}"]
+        try:
+            found += _meridian_problems(mesh, homology, links, surface.meridians(mesh, homology))
+        except surface.MeshTooCoarseError as error:
+            found.append(str(error))
         problems += [f"{m.label} {{{m.p},{m.q}}}: {problem}" for problem in found]
     assert not problems, "\n".join(problems)

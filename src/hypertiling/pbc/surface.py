@@ -15,6 +15,12 @@ Every flag triangle is a copy of the triangle with the angles pi/p at the site, 
 corner, in the hyperbolic plane, or in the Euclidean plane or on the sphere for the flat and spherical types.  A mesh
 keeps the corners of each of its triangles in such a copy.  These give the intrinsic lengths of its edges, also after
 refining.
+
+:func:`tree_cotree` splits the edges of a mesh into a spanning tree of the vertices, the edges that a spanning tree of
+the triangles crosses, and 2g edges left over (Eppstein 2003).  These give the Z2 homology class of every closed walk
+along the edges, :func:`homology_class`.  :func:`meridians` then finds g disjoint simple closed curves along the edges
+whose classes are independent.  Cutting the surface open along them leaves a sphere with 2g holes, the first step
+towards drawing the lattice on a sphere with g handles.
 """
 
 import operator
@@ -22,7 +28,7 @@ from typing import NamedTuple
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 
 from . import graph
 
@@ -340,17 +346,22 @@ def refine(mesh, times=1):
     SurfaceMesh
         With 4^times as many triangles.
     """
-    try:
-        if isinstance(times, (bool, np.bool_)):
-            raise TypeError
-        times = operator.index(times)
-    except TypeError:
-        raise ValueError("[hypertiling] Error: times must be an integer >= 0.") from None
-    if times < 0:
-        raise ValueError("[hypertiling] Error: times must be an integer >= 0.")
-    for _ in range(times):
+    for _ in range(_at_least(times, 0, "times")):
         mesh = _refine_once(mesh)
     return mesh
+
+
+def _at_least(value, least, name):
+    """value as an int, unless it is not an integer >= least (a bool is not), which raises a ValueError."""
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError
+        value = operator.index(value)
+    except TypeError:
+        value = None
+    if value is None or value < least:
+        raise ValueError(f"[hypertiling] Error: {name} must be an integer >= {least}.")
+    return value
 
 
 def _mesh_problems(mesh, simplicial=True):
@@ -402,3 +413,463 @@ def _mesh_problems(mesh, simplicial=True):
         if len(np.unique(np.sort(triangles, axis=1), axis=0)) < len(triangles):
             return ["two triangles have the same three vertices"]
     return []
+
+
+# --- turning around the vertices ---------------------------------------------------------------------------------
+
+
+class _Rotation(NamedTuple):
+    """The sides of the triangles of a closed, oriented mesh along its edges and around its vertices, see _rotation."""
+
+    forward: np.ndarray
+    backward: np.ndarray
+    ccw: np.ndarray
+
+
+def _rotation(mesh):
+    """The sides of the triangles along every edge and around every vertex of a closed, oriented mesh.
+
+    Side s = 3 t + i of triangle t runs from ``triangles[t, i]`` to ``triangles[t, (i + 1) % 3]`` along
+    ``tri_edges[t, i]``.  forward[k] and backward[k] are the sides along edge k from ``edges[k, 0]`` to ``edges[k, 1]``
+    and back.  ccw[s] is the next side counterclockwise around the vertex that side s leaves.  Turning from s through
+    its triangle s // 3 leads to the other edge of the triangle at that vertex, and ccw[s] leaves the vertex along that
+    edge in the triangle across it.  So triangle s // 3 lies between the sides s and ccw[s].
+    """
+    edge = mesh.tri_edges.ravel()
+    side = np.arange(len(edge))
+    is_forward = mesh.edges[edge, 0] == mesh.triangles.ravel()
+    forward = np.empty(len(mesh.edges), dtype=np.int64)
+    backward = np.empty(len(mesh.edges), dtype=np.int64)
+    forward[edge[is_forward]] = side[is_forward]
+    backward[edge[~is_forward]] = side[~is_forward]
+    across = np.where(is_forward, backward[edge], forward[edge])  # the side along the same edge in the other triangle
+    return _Rotation(forward, backward, across[side - side % 3 + (side + 2) % 3])
+
+
+def _leaving(mesh, rotation, edge, vertex):
+    """The side along an edge that leaves one of its two ends."""
+    return rotation.forward[edge] if mesh.edges[edge, 0] == vertex else rotation.backward[edge]
+
+
+def _left_turn(mesh, rotation, vertex, came_by, leaves_by):
+    """The sides that leave a vertex on the left of a walk that comes in along one edge and leaves along another.
+
+    These are the sides strictly between the two edges, counterclockwise from the edge the walk leaves by.  Where the
+    walk turns back along the edge it came by, they are all the other sides at the vertex.  Their triangles, and the
+    triangle of the side the walk leaves by, are the triangles on the left of the walk at the vertex.
+    """
+    back = _leaving(mesh, rotation, came_by, vertex)
+    sides, s = [], rotation.ccw[_leaving(mesh, rotation, leaves_by, vertex)]
+    while s != back:
+        sides.append(s)
+        s = rotation.ccw[s]
+    return sides
+
+
+# --- trees -------------------------------------------------------------------------------------------------------
+
+
+def _bfs_tree(n_nodes, ends, usable, root=0):
+    """A breadth-first tree in a graph whose edge k joins the nodes ``ends[k, 0]`` and ``ends[k, 1]``.
+
+    The tree uses only the edges where usable is True; several of them may join the same two nodes.  Returns parent,
+    the edge from every node to its parent (-1 at the root and at the nodes it does not reach), and depth, the number
+    of edges from every node up to the root (-1 at the nodes it does not reach).  A node joins the tree from the
+    node with the smallest number in the layer above, along the edge with the smallest number, so the tree is the
+    same on every run.
+    """
+    keep = np.flatnonzero(usable)
+    node = np.concatenate([ends[keep, 0], ends[keep, 1]])
+    other = np.concatenate([ends[keep, 1], ends[keep, 0]])
+    edge = np.concatenate([keep, keep])
+    order = np.lexsort((edge, node))
+    node, other, edge = node[order], other[order], edge[order]
+    first = np.searchsorted(node, np.arange(n_nodes + 1))  # the edges at node x are first[x]:first[x + 1]
+    parent = np.full(n_nodes, -1, dtype=np.int64)
+    depth = np.full(n_nodes, -1, dtype=np.int64)
+    depth[root] = 0
+    layer, level = np.array([root]), 0
+    while len(layer):
+        level += 1
+        start, count = first[layer], first[layer + 1] - first[layer]
+        at = np.repeat(start - np.cumsum(count) + count, count) + np.arange(count.sum())
+        new = depth[other[at]] < 0
+        reached, index = np.unique(other[at][new], return_index=True)
+        parent[reached] = edge[at][new][index]
+        depth[reached] = level
+        layer = reached
+    return parent, depth
+
+
+def _tree_path(ends, parent, key, a, b):
+    """The path from node a to node b in a tree, as the list of its nodes and the list of the edges between them.
+
+    parent[x] is the edge from node x to its parent, and key grows strictly from every node to its children, as the
+    depth or the distance from the root does.
+    """
+    ups, bys = ([a], [b]), ([], [])  # the nodes and edges climbed from a and from b
+    while ups[0][-1] != ups[1][-1]:
+        side = 0 if key[ups[0][-1]] >= key[ups[1][-1]] else 1  # the node with the larger key cannot be where they meet
+        x = ups[side][-1]
+        e = parent[x]
+        if e < 0:
+            raise RuntimeError("[hypertiling] Error: internal error: the two nodes are not in the same tree.")
+        bys[side].append(e)
+        ups[side].append(ends[e, 0] + ends[e, 1] - x)
+    return ups[0] + ups[1][-2::-1], bys[0] + bys[1][::-1]
+
+
+def _tree_cycle(ends, parent, key, edge):
+    """The cycle that an edge outside a tree closes in it, as its nodes and its edges.
+
+    The cycle runs from u = ``ends[edge, 0]`` along the edge to v and then through the tree back to u.  Its edge k
+    joins its nodes k and k + 1 (the last one the last node and u), and the nodes are all different.
+    """
+    u, v = ends[edge]
+    nodes, edges = _tree_path(ends, parent, key, v, u)
+    return np.array([u] + nodes[:-1], dtype=np.int64), np.array([edge] + edges, dtype=np.int64)
+
+
+# --- homology ----------------------------------------------------------------------------------------------------
+
+
+def gf2_rank(rows):
+    """Rank over GF(2) of a list of vectors.
+
+    Parameters
+    ----------
+    rows : iterable of int, or array_like of shape (m, k)
+        The vectors: Python ints, whose bit j is entry j, or the rows of a 2D array, whose entries count mod 2.
+
+    Returns
+    -------
+    int
+
+    Examples
+    --------
+    >>> gf2_rank([0b011, 0b110, 0b101])  # the third is the sum of the first two
+    2
+    >>> gf2_rank([[1, 0, 1], [0, 1, 1], [1, 1, 2]])
+    2
+    """
+    if np.ndim(rows) == 2:
+        bits = np.asarray(rows) % 2 == 1
+        rows = [int.from_bytes(np.packbits(row, bitorder="little").tobytes(), "little") for row in bits]
+    pivots, rank = {}, 0
+    for r in rows:
+        r = int(r)
+        while r:
+            top = r.bit_length() - 1
+            if top not in pivots:
+                pivots[top], rank = r, rank + 1
+                break
+            r ^= pivots[top]
+    return rank
+
+
+class TreeCotree(NamedTuple):
+    """A tree-cotree decomposition of the edges of a closed mesh, made by :func:`tree_cotree`.
+
+    Attributes
+    ----------
+    tree : ndarray of int64, shape (N,)
+        ``tree[v]`` is the edge from vertex v to its parent in the tree, a spanning tree of the vertices; -1 at its
+        root, vertex 0.
+    cotree : ndarray of int64, shape (T,)
+        ``cotree[t]`` is the edge across which triangle t borders its parent in the cotree, a spanning tree of the
+        triangles that crosses no edge of the tree; -1 at its root, triangle 0.
+    leftover : ndarray of int64, shape (2g,)
+        The edges that neither the tree has nor the cotree crosses, in increasing order.
+    mask : ndarray of bool, shape (K, 2g)
+        ``mask[e, j]`` tells whether the loop δ_j crosses edge e.  δ_j crosses the leftover edge ``leftover[j]`` and
+        returns through the cotree, from the triangle on one side of the edge to the triangle on the other.
+    """
+
+    tree: np.ndarray
+    cotree: np.ndarray
+    leftover: np.ndarray
+    mask: np.ndarray
+
+
+def tree_cotree(mesh):
+    """Split the edges of a closed mesh into a tree, a cotree and 2g edges left over (Eppstein 2003).
+
+    The tree is a breadth-first spanning tree of the vertices, from vertex 0.  The cotree is a breadth-first spanning
+    tree of the triangles, from triangle 0, in which neighbouring triangles are joined across every edge that is not
+    in the tree.  The 2g edges in neither, ℓ_j = ``leftover[j]``, give two bases of the Z2 homology of the surface:
+
+    * the fundamental cycle c_j runs along ℓ_j and back through the tree;
+    * the loop δ_j crosses ℓ_j and returns through the cotree.
+
+    The tree has no edge that a loop δ_j crosses, so c_i crosses δ_j only at ℓ_i, and only for i = j.  Hence the class
+    of a closed walk along the edges is the sum of the c_j for which it crosses δ_j an odd number of times.
+    ``mask`` records which edges every δ_j crosses, and :func:`homology_class` counts the crossings.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed, connected mesh, from :func:`flag_mesh` or :func:`refine`; it need not be simplicial.
+
+    Returns
+    -------
+    TreeCotree
+
+    Raises
+    ------
+    ValueError
+        If the mesh is not a closed, connected, oriented surface.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> mesh = flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*"))
+    >>> tree_cotree(mesh).leftover.shape  # the genus is 3
+    (6,)
+    """
+    problems = _mesh_problems(mesh, simplicial=False)
+    if problems:
+        raise ValueError(f"[hypertiling] Error: tree_cotree needs a closed, oriented mesh: {problems[0]}.")
+    n_vertices, n_edges, n_triangles = len(mesh.kind), len(mesh.edges), len(mesh.triangles)
+    tree, depth = _bfs_tree(n_vertices, mesh.edges, np.ones(n_edges, dtype=bool))
+    in_tree = np.zeros(n_edges, dtype=bool)
+    in_tree[tree[tree >= 0]] = True
+    rotation = _rotation(mesh)
+    faces = np.stack([rotation.forward // 3, rotation.backward // 3], axis=1)  # the two triangles along every edge
+    cotree, codepth = _bfs_tree(n_triangles, faces, ~in_tree)
+    if (depth < 0).any():
+        raise ValueError("[hypertiling] Error: tree_cotree needs a connected mesh.")
+    in_cotree = np.zeros(n_edges, dtype=bool)
+    in_cotree[cotree[cotree >= 0]] = True
+    leftover = np.flatnonzero(~in_tree & ~in_cotree)
+    if (codepth < 0).any() or len(leftover) != 2 * mesh.genus:  # K - (N - 1) - (T - 1) = 2 - χ
+        raise RuntimeError(f"[hypertiling] Error: internal error: {len(leftover)} edges are left over from the tree "
+                           f"and the cotree, not 2g = {2 * mesh.genus}.")
+    mask = np.zeros((n_edges, len(leftover)), dtype=bool)
+    for j, e in enumerate(leftover):
+        mask[_tree_path(faces, cotree, codepth, faces[e, 0], faces[e, 1])[1], j] = True
+        mask[e, j] = True
+    return TreeCotree(tree, cotree, leftover, mask)
+
+
+def homology_class(homology, edges):
+    """The Z2 homology class of a closed walk along the edges of a mesh.
+
+    Parameters
+    ----------
+    homology : TreeCotree
+        From :func:`tree_cotree` of the mesh.
+    edges : array_like of int
+        The edges of the walk, in any order.  An edge that the walk runs along twice counts twice.
+
+    Returns
+    -------
+    ndarray of bool, shape (2g,)
+        Entry j tells whether the walk crosses the loop δ_j an odd number of times, which makes it its coefficient of
+        the fundamental cycle c_j (see :func:`tree_cotree`).  Two closed walks have the same class exactly when they
+        are homologous over Z2; a walk that bounds, such as the link of a vertex, has the class zero.
+    """
+    return np.logical_xor.reduce(homology.mask[np.asarray(edges, dtype=np.int64)], axis=0)
+
+
+def _root_classes(parent, parent_node, mask):
+    """For every node of a forest, the sum of the masks of the edges on its path up to the root of its tree.
+
+    parent[x] is the edge from node x to its parent parent_node[x], or -1 at a root.  The paths are summed by pointer
+    jumping: after round r, node x knows the sum up to its ancestor 2^r generations up, or up to its root.
+    """
+    has = parent >= 0
+    up = np.where(has, parent_node, np.arange(len(parent)))
+    classes = np.zeros((len(parent), mask.shape[1]), dtype=bool)
+    classes[has] = mask[parent[has]]
+    while True:
+        upper = up[up]
+        if (upper == up).all():
+            return classes
+        classes ^= classes[up]
+        up = upper
+
+
+# --- meridians ---------------------------------------------------------------------------------------------------
+
+
+class Meridian(NamedTuple):
+    """A simple closed curve along the edges of a mesh, made by :func:`meridians`.
+
+    Attributes
+    ----------
+    vertices : ndarray of int64, shape (m,)
+        The vertices along the curve, each once.
+    edges : ndarray of int64, shape (m,)
+        ``edges[k]`` joins ``vertices[k]`` and ``vertices[(k + 1) % m]``.
+    length : float
+        The intrinsic length of the curve, the sum of the lengths of its edges.
+    homology : ndarray of bool, shape (2g,)
+        Its Z2 homology class, :func:`homology_class` of its edges.
+    """
+
+    vertices: np.ndarray
+    edges: np.ndarray
+    length: float
+    homology: np.ndarray
+
+
+class MeshTooCoarseError(ValueError):
+    """A mesh is too coarse to find curves that keep apart; :func:`refine` it and try again."""
+
+
+_TRIES = 32  # how many of the shortest candidates from a root meridians tries until one crosses the polylines
+
+
+def meridians(mesh, homology=None, *, roots=8, seed=0):
+    """g disjoint simple closed curves along the edges of a mesh of genus g, whose Z2 homology classes are independent.
+
+    Disjoint simple closed curves with independent classes do not separate the surface, so cutting it open along
+    these g leaves a sphere with 2g holes: they are meridians of the g handles of a sphere with handles.  The curves
+    keep off the sites and run along no edge of a polyline.  So they meet the edges of the lattice only at vertices
+    inside the polylines, and there they cross them from one side to the other.  They also keep apart: no vertex of
+    one is a vertex of another or a neighbour of one.
+
+    The curves are found one after the other, in what the curves before leave free.  Shortest-path trees grow there
+    from a few roots, and every edge outside a tree closes a cycle in it.  The cycle is a candidate if its class is not
+    in the span of the classes before and it crosses every polyline it meets.  Every tree offers the candidate with the
+    shortest loop from the root, out to one end of the edge and back from the other, and the curve is the shortest
+    of these.  The roots lie off the polylines, in every piece of the free part that has a cycle: ``roots`` of them in
+    the largest piece and one in every other.  In each piece, the first root is drawn at random from seed, and every
+    further one is the vertex farthest from the roots before it.
+
+    Parameters
+    ----------
+    mesh : SurfaceMesh
+        A closed, simplicial mesh, for example a flag mesh refined at least once.
+    homology : TreeCotree, optional
+        :func:`tree_cotree` of the mesh, made here if not given.
+    roots : int, default 8
+        How many shortest-path trees to search in the largest free piece for every curve: more find shorter curves,
+        more slowly.
+    seed : int, default 0
+        Seeds the choice of the first roots.  The same seed gives the same curves.
+
+    Returns
+    -------
+    list of Meridian
+        The g curves in the order found; none on a sphere.
+
+    Raises
+    ------
+    ValueError
+        If the mesh is not a closed, simplicial surface, if homology does not belong to it, or if roots is not an
+        integer >= 1.
+    MeshTooCoarseError
+        If the search finds fewer than g curves.  A finer mesh, from :func:`refine`, has more room for them.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> mesh = refine(flag_mesh(HyperbolicPBCGraph(7, 3, "R3.1*")), 2)
+    >>> len(meridians(mesh))  # the genus
+    3
+    """
+    problems = _mesh_problems(mesh)
+    if problems:
+        raise ValueError(f"[hypertiling] Error: meridians needs a closed, simplicial mesh, such as a flag mesh refined "
+                         f"once: {problems[0]}.")
+    roots = _at_least(roots, 1, "roots")
+    genus, n_vertices, n_edges = mesh.genus, len(mesh.kind), len(mesh.edges)
+    if homology is None:
+        homology = tree_cotree(mesh)
+    if homology.mask.shape != (n_edges, 2 * genus):
+        raise ValueError("[hypertiling] Error: homology does not belong to this mesh; make it with tree_cotree(mesh).")
+    ends, lengths, mask = mesh.edges, mesh.lengths, homology.mask
+    rotation, side_edge = _rotation(mesh), mesh.tri_edges.ravel()
+
+    keys = ends.min(axis=1) * n_vertices + ends.max(axis=1)  # the mesh is simplicial: one edge for two vertices
+    by_key = np.argsort(keys)
+    sorted_keys = keys[by_key]
+    on_polyline = np.zeros(n_edges, dtype=bool)
+    on_polyline[mesh.polyline_edges] = True
+    crossing = np.full((n_vertices, 2), -1, dtype=np.int64)  # the two edges of the polyline through a vertex
+    crossing[mesh.polylines[:, 1:-1], 0] = mesh.polyline_edges[:, :-1]
+    crossing[mesh.polylines[:, 1:-1], 1] = mesh.polyline_edges[:, 1:]
+
+    def crosses_polylines(vertices, edges):
+        """Whether a cycle crosses every polyline it meets: one of its two edges at the vertex lies on the left."""
+        for k in np.flatnonzero(crossing[vertices, 0] >= 0):
+            x = vertices[k]
+            left = side_edge[_left_turn(mesh, rotation, x, edges[k - 1], edges[k])]
+            if np.isin(crossing[x], left).sum() != 1:
+                return False
+        return True
+
+    def shortest_from(root, graph_h, usable, basis):
+        """The distances from root, and the shortest candidate (length, vertices, edges) for its tree, or None."""
+        dist, pred = dijkstra(graph_h, indices=root, return_predecessors=True)
+        child = np.flatnonzero(pred >= 0)
+        parent = np.full(n_vertices, -1, dtype=np.int64)
+        parent[child] = by_key[np.searchsorted(sorted_keys, np.minimum(child, pred[child]) * n_vertices
+                                               + np.maximum(child, pred[child]))]
+        classes = _root_classes(parent, pred, mask)
+        in_tree = np.zeros(n_edges, dtype=bool)
+        in_tree[parent[child]] = True
+        candidates = np.flatnonzero(usable & ~in_tree & np.isfinite(dist)[ends].all(axis=1))
+        u, v = ends[candidates, 0], ends[candidates, 1]
+        cls = classes[u] ^ classes[v] ^ mask[candidates]  # the class of the cycle the edge closes in the tree
+        for pivot, vector in basis:
+            cls[cls[:, pivot]] ^= vector
+        new = cls.any(axis=1)  # not in the span of the classes before
+        loop = (dist[u] + dist[v] + lengths[candidates])[new]  # from the root out along u and back along v
+        candidates = candidates[new]
+        for k in np.argsort(loop, kind="stable")[:_TRIES]:
+            vertices, edges = _tree_cycle(ends, parent, dist, candidates[k])
+            if crosses_polylines(vertices, edges):
+                return dist, (lengths[edges].sum(), vertices, edges)
+        return dist, None
+
+    free = mesh.kind != SITE  # the vertices that the next curve may use
+    rng = np.random.default_rng(seed)
+    basis, curves = [], []  # the classes of the curves so far, reduced to echelon form: (pivot, vector)
+    for i in range(genus):
+        usable = free[ends].all(axis=1) & ~on_polyline
+        a, b, w = ends[usable, 0], ends[usable, 1], lengths[usable]
+        graph_h = csr_matrix((np.concatenate([w, w]), (np.concatenate([a, b]), np.concatenate([b, a]))),
+                             shape=(n_vertices, n_vertices))
+        # The curves so far and their neighbours can cut off small pieces, often single vertices.  Only the pieces
+        # with a cycle are searched: the largest from `roots` roots, every other one from one root.  The roots lie off
+        # the polylines, so that the cycles through a root do not touch a polyline there.
+        n_parts, part = connected_components(graph_h, directed=False)
+        size = np.bincount(part, minlength=n_parts)
+        with_cycle = np.bincount(part[a], minlength=n_parts) >= size
+        pieces = [piece for piece in np.lexsort((np.arange(n_parts), -size)) if with_cycle[piece]]  # largest first
+        best = None
+        for rank, piece in enumerate(pieces):
+            pool = (part == piece) & (crossing[:, 0] < 0)
+            if not pool.any():
+                pool = part == piece
+            root = np.flatnonzero(pool)[rng.integers(np.count_nonzero(pool))]
+            nearest = np.full(n_vertices, np.inf)
+            for _ in range(roots if rank == 0 else 1):
+                dist, found = shortest_from(root, graph_h, usable, basis)
+                if found is not None and (best is None or found[0] < best[0]):
+                    best = found
+                nearest = np.minimum(nearest, dist)
+                spread = np.where(pool, nearest, -np.inf)
+                root = int(np.argmax(spread))  # the vertex of the pool farthest from the roots so far
+                if not spread[root] > 0:  # every vertex of the pool is a root already
+                    break
+        if best is None:
+            raise MeshTooCoarseError(f"[hypertiling] Error: found only {i} of the {genus} meridians that keep apart; "
+                                     f"refine the mesh and try again.")
+        length, vertices, edges = best
+        cls = homology_class(homology, edges)
+        curves.append(Meridian(vertices, edges, float(length), cls))
+        reduced = cls.copy()
+        for pivot, vector in basis:
+            if reduced[pivot]:
+                reduced ^= vector
+        basis.append((int(np.argmax(reduced)), reduced))
+        on = np.zeros(n_vertices, dtype=bool)
+        on[vertices] = True
+        near = on.copy()
+        near[ends[on[ends[:, 0]], 1]] = True
+        near[ends[on[ends[:, 1]], 0]] = True
+        free &= ~near
+    return curves

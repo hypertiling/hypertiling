@@ -1,7 +1,8 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: plan only, nothing implemented. Scope: simple lattices (`pbc_menu(p, q, simple=True)`),
-genus 1 to about 10.
+Status: milestones 0–2 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+`homology_class`, `meridians`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices
+(`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
 
 ## 1. What `hypertiling.pbc` already provides
 
@@ -93,6 +94,9 @@ Why this route:
   edges.
 * Sanity check: the 2g fundamental cycles have an intersection form of GF(2) rank 2g. Move `gf2_rank` from
   `examples/pbc_demo.py` into the module.
+* As built: `mask` is a bool array, `mask[e, j]`, so any genus works. The intersection-form check runs in the
+  tests, which count intersections on their own: push one walk off to its left, then count how often the other
+  runs along the edges it crosses.
 
 ### 4.3 Meridians
 
@@ -106,6 +110,19 @@ For i = 1..g, greedily:
 Disjoint simple closed curves with independent Z2 classes do not separate the surface, so the cut gives a
 sphere with 2g holes. Sites stay off the handles, and graph edges cross the meridians transversally at
 polyline vertices. If no candidate is found (mesh too coarse), refine once more and restart.
+
+As built:
+
+* Shortest-path trees (by intrinsic length) instead of BFS trees. Each tree offers the candidate with the
+  shortest loop through its root.
+* A candidate must cross every polyline it meets. Touching one from one side is rejected.
+* Roots lie off the polylines: a short cycle through a root on a polyline, running parallel to it, touches
+  it there. The 1-rings cut off single vertices, which wasted roots, so the roots go into every piece of H
+  that has a cycle: 8 in the largest piece, one in each other piece. The first root of each piece comes from
+  `seed`, the others by farthest-point sampling. On R2.1–R4.6, the first meridian then equals the result of
+  searching from all roots, and the total length is within 2% of it.
+* At refine 2, all 80 simple lattices of genus ≤ 10 get their meridians. 29 multigraphs of genus ≤ 10 need
+  refine 3, and all succeed there. R3.5 at refine 1 raises `MeshTooCoarseError`.
 
 ### 4.4 Cuts → disk
 
@@ -203,8 +220,8 @@ polyline vertices. If no candidate is found (mesh too coarse), refine once more 
 
 0. Environment: done. `~/venvs/hyper-venv` has the editable install with numpy, scipy, networkx,
    matplotlib and plotly 7.2.0. Still declare the `plot3d` extra (§5) for other users.
-1. Flag mesh, refinement and polylines; tests on tori and menu items.
-2. Tree–cotree and meridians.
+1. Flag mesh, refinement and polylines; tests on tori and menu items. Done.
+2. Tree–cotree and meridians. Done.
 3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net).
 4. Reference surface, Floater maps and composition → the sphere part with holes.
 5. Handles and the curves on them; the end-to-end rotation-system test.
