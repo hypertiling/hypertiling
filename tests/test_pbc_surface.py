@@ -14,8 +14,14 @@ The tree-cotree decomposition is checked for its trees and its loops, and its ho
 numbers that the helpers here count on their own: a closed walk pushed off to its left crosses the edges in its left
 turns, and the parity of its crossings with another walk is their intersection number.  The intersection form of the
 2g fundamental cycles must have rank 2g.  The meridians must be simple, apart from each other, off the sites, across
-the polylines, Z2-independent and together non-separating.  The sweeps over all simple lattices of genus up to 10 are
-marked slow.
+the polylines, Z2-independent and together non-separating.  The nets must be disks with their boundaries in the order of
+the chain, mapped onto the unit disk without folds.
+
+The reference surfaces (spheres with 2g holes, cut open along a chain) are checked from their points alone: they lie on
+the unit sphere outside the holes, their triangles face outwards and cover the sphere once, and every segment of the
+boundary runs evenly around its hole or along its path.  The sphere parts must put the boundary of the net where the
+reference surface has it, glue the copies of every vertex back together (except on the holes, without a twist), and
+keep the order of the edges around every site.  The sweeps over all simple lattices of genus up to 10 are marked slow.
 """
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -1053,16 +1059,367 @@ NETS_TOO_COARSE = {"R9.17", "R10.13", "R10.14", "R10.16"}
 
 @pytest.mark.slow
 def test_sweep_nets_up_to_genus_10():
-    """Every simple lattice of genus <= 10 gets a net (about 10 minutes), except the known ones."""
+    """Every simple lattice of genus <= 10 gets a net and a sphere part (about 12 minutes), except the known ones."""
     items = sorted((m for maps in conder._index().values() for m in maps if m.multiplicity == 1 and m.genus <= 10),
                    key=lambda m: (m.genus, m.sites, m.label))
     problems = []
     for m in items:
+        lattice = graph.map_graph(m)
         try:
-            found = _net_problems(surface.net(graph.map_graph(m)))
+            net = surface.net(lattice)
+            found = _net_problems(net) + _sphere_problems(surface.sphere_part(net), lattice)
             if m.label in NETS_TOO_COARSE:
                 found.append("now fits: take it off NETS_TOO_COARSE")
         except surface.MeshTooCoarseError as error:
             found = [] if m.label in NETS_TOO_COARSE else [str(error)]
         problems += [f"{m.label} {{{m.p},{m.q}}}: {problem}" for problem in found]
     assert not problems, "\n".join(problems)
+
+
+# --- the reference surface and the sphere part (milestone 4) ---------------------------------------------------------
+
+
+def _solid_angles(a, b, c):
+    """Signed areas of the spherical triangles with corners a, b, c on the unit sphere (Van Oosterom and Strackee)."""
+    det = np.einsum("ij,ij->i", a, np.cross(b, c))
+    return 2 * np.arctan2(det, 1 + (a * b).sum(axis=1) + (b * c).sum(axis=1) + (c * a).sum(axis=1))
+
+
+def _hole_frames(longitudes):
+    """The centre of every hole and the directions east and north there."""
+    zero = np.zeros(len(longitudes))
+    center = np.stack([np.cos(longitudes), np.sin(longitudes), zero], axis=1)
+    east = np.stack([-np.sin(longitudes), np.cos(longitudes), zero], axis=1)
+    return center, east, np.array([0.0, 0.0, 1.0])
+
+
+def _angles_on_holes(longitudes, radius, holes, points):
+    """The angles of points on the circles of the given holes, counterclockwise from the east as seen from outside, and
+    how far each point is from its circle."""
+    center, east, north = _hole_frames(longitudes)
+    c = center[holes]
+    off = np.abs(np.arccos(np.clip((points * c).sum(axis=1), -1, 1)) - radius)
+    return np.arctan2(points @ north, (points * east[holes]).sum(axis=1)) % (2 * np.pi), off
+
+
+def _polygon_areas(longitudes, rings):
+    """The areas of spherical polygons around the centres of the holes, from corners in any order around each."""
+    center, east, north = _hole_frames(longitudes)
+    total = 0.0
+    for h, ring in enumerate(rings):
+        ring = ring[np.argsort(np.arctan2(ring @ north, ring @ east[h]))]
+        total += _solid_angles(np.repeat(center[h][None], len(ring), axis=0), ring, np.roll(ring, -1, axis=0)).sum()
+    return total
+
+
+def _reference_problems(ref):
+    """What is wrong with a reference surface, as a list."""
+    g, problems = ref.genus, []
+    points, corner = ref.points, ref.origin[ref.triangles]
+    if not np.allclose(np.linalg.norm(points, axis=1), 1, atol=1e-14):
+        problems.append("the points are not on the unit sphere")
+    if _disk_topology(ref.triangles) != (1, 1):
+        problems.append(f"Euler characteristic and boundary loops {_disk_topology(ref.triangles)}, not a disk")
+    if len(np.unique(ref.origin)) != len(points):
+        problems.append("some points are not vertices of the disk")
+    center, _, _ = _hole_frames(ref.longitudes)
+    distance = np.arccos(np.clip(points @ center.T, -1, 1))
+    if (distance < ref.radius - 1e-12).any():
+        problems.append("a point lies inside a hole")
+
+    # The triangles all face outwards and, with the polygons that the points on every circle span, cover the sphere
+    # once.
+    area = _solid_angles(points[corner[:, 0]], points[corner[:, 1]], points[corner[:, 2]])
+    on_circle = np.abs(distance - ref.radius) < 1e-12
+    rings = [points[on_circle[:, h]] for h in range(2 * g)]
+    if not (area > 0).all() or not np.isclose(area.sum() + _polygon_areas(ref.longitudes, rings), 4 * np.pi,
+                                              rtol=1e-12):
+        problems.append("the triangles do not cover the sphere outside the holes once")
+
+    # The boundary: segments in the order of the labels, on their circles and paths, every vertex at its share
+    ahead = {(a, b): t for t, row in enumerate(ref.triangles.tolist()) for a, b in zip(row, row[1:] + row[:1])}
+    loop = np.append(ref.boundary, ref.boundary[0])
+    ends = np.append(ref.segments, len(ref.boundary))
+    xy = ref.xy[loop]
+    alpha = np.unwrap(np.arctan2(xy[:, 1], xy[:, 0]))
+    if not np.allclose(np.hypot(*xy.T), 1) or not (np.diff(alpha) > 0).all() or not np.isclose(
+            alpha[-1] - alpha[0], 2 * np.pi):
+        problems.append("the boundary does not go once counterclockwise around the unit circle")
+    alpha -= alpha[0]
+    for s, (kind, index, part) in enumerate(ref.labels):
+        piece = loop[ends[s]:ends[s + 1] + 1]
+        p = points[ref.origin[piece]]
+        if not np.allclose(alpha[[ends[s], ends[s + 1]]], ref.intervals[[s, s + 1]], atol=1e-12):
+            problems.append(f"segment {s} is not on its interval")
+        share = (alpha[ends[s]:ends[s + 1] + 1] - ref.intervals[s]) / (ref.intervals[s + 1] - ref.intervals[s])
+        if kind == "hole":
+            angle, off = _angles_on_holes(ref.longitudes, ref.radius, np.full(len(p), index), p)
+            turned = (angle[0] - angle) % (2 * np.pi)  # clockwise from the start of the segment
+            turned[-1] = turned[-1] or 2 * np.pi
+            if off.max() > 1e-12 or not np.allclose(turned / turned[-1], share, atol=1e-9):
+                problems.append(f"segment {s} does not run evenly around hole {index}")
+            if (part == "left" and (p[:, 2] < -1e-12).any()) or (part == "right" and (p[:, 2] > 1e-12).any()):
+                problems.append(f"segment {s} is on the wrong half of hole {index}")
+        else:
+            lon = np.unwrap(np.arctan2(p[:, 1], p[:, 0]))
+            a, b = ref.longitudes[index] + ref.radius, ref.longitudes[index + 1] - ref.radius
+            run = (lon - lon[0]) / (b - a) * (1 if part == "left" else -1)
+            if np.abs(p[:, 2]).max() > 1e-12 or not np.allclose(run, share, atol=1e-9):
+                problems.append(f"segment {s} does not run evenly along path {index}")
+            third = [ref.origin[np.setdiff1d(ref.triangles[ahead[x, y]], [x, y])[0]] for x, y in zip(piece, piece[1:])]
+            if (part == "left") != (points[third, 2] > 0).all() or (part == "right") != (points[third, 2] < 0).all():
+                problems.append(f"the {part} side of path {index} is not on its side of the equator")
+
+    # The chain: its points have two copies, both on the boundary; every other point one
+    copies = np.bincount(ref.origin, minlength=len(points))
+    on_chain = np.zeros(len(points), dtype=bool)
+    for s, (kind, _, _) in enumerate(ref.labels):
+        if kind == "path":
+            on_chain[ref.origin[loop[ends[s]:ends[s + 1] + 1]]] = True
+    if (copies[on_chain] != 2).any() or (copies[~on_chain] != 1).any() or not np.isin(
+            np.flatnonzero(copies[ref.origin] == 2), ref.boundary).all():
+        problems.append("the chain is not cut open into two sides")
+
+    # Floater: every triangle counterclockwise, and together they fill the polygon of the boundary
+    q = ref.xy[ref.triangles]
+    u, v = q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]
+    flat = (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]) / 2
+    polygon = ref.xy[ref.boundary]
+    shoelace = (polygon[:, 0] * np.roll(polygon[:, 1], -1) - np.roll(polygon[:, 0], -1) * polygon[:, 1]).sum() / 2
+    if not (flat > 0).all() or not np.isclose(flat.sum(), shoelace, rtol=1e-9):
+        problems.append("the map of the reference surface onto the unit disk folds")
+    return problems
+
+
+@pytest.mark.parametrize("genus", [1, 2, 3, 5, 9])
+def test_reference_surface(genus):
+    ref = surface.reference_surface(genus)
+    assert ref.genus == genus and len(ref.segments) == 8 * genus - 4 and ref.labels == surface.segment_labels(genus)
+    assert (np.diff(ref.longitudes) > 2 * ref.radius).all()
+    assert _reference_problems(ref) == []
+
+
+def _distances(points, to):
+    """For every point, the distance to the nearest of some other points."""
+    return np.abs(points[:, None] - to[None]).max(axis=2).min(axis=1)
+
+
+def test_reference_surface_with_samples():
+    """Given samples replace the evenly spaced ones: 24 on every segment, unevenly spaced, but never more than pi / 4
+    apart on a circle, so that none are added."""
+    genus, count = 2, 24
+    rng = np.random.default_rng(1)
+    segment = np.repeat(np.arange(8 * genus - 4), count)
+    frac = (np.tile(np.arange(count), 8 * genus - 4) + np.where(np.arange(len(segment)) % count, rng.uniform(
+        0.1, 0.9, len(segment)), 0)) / count
+    ref = surface.reference_surface(genus, samples=(segment, frac))
+    assert _reference_problems(ref) == []
+    # every sample is a vertex of the boundary, on both sides for a path, and the boundary has no other vertices
+    expected, found = surface._segment_points(ref, segment, frac), ref.points[ref.origin[ref.boundary]]
+    assert _distances(found, expected).max() < 1e-12 and _distances(expected, found).max() < 1e-12
+
+
+def test_reference_surface_fills_wide_gaps():
+    """With samples only at the ends of the segments, evenly spaced points fill the circles and the paths."""
+    genus = 3
+    segment = np.arange(8 * genus - 4)
+    ref = surface.reference_surface(genus, samples=(segment, np.zeros(len(segment))))
+    assert _reference_problems(ref) == []
+    found = ref.points[ref.origin[ref.boundary]]
+    assert _distances(surface._segment_points(ref, segment, np.zeros(len(segment))), found).max() < 1e-12
+    center, east, north = _hole_frames(ref.longitudes)
+    for h in range(2 * genus):
+        on = np.abs(np.arccos(np.clip(found @ center[h], -1, 1)) - ref.radius) < 1e-12
+        angle = np.sort(np.arctan2(found[on] @ north, found[on] @ east[h]))
+        assert np.diff(np.append(angle, angle[0] + 2 * np.pi)).max() <= np.pi / 4 + 1e-12
+
+
+def test_reference_surface_layout():
+    ref = surface.reference_surface(3, radius=0.1, longitudes=[-2, -1.5, -0.3, 0.2, 1, 2.1], spacing=0.03)
+    assert ref.radius == 0.1 and ref.longitudes.tolist() == [-2, -1.5, -0.3, 0.2, 1, 2.1]
+    assert _reference_problems(ref) == []
+    lengths = np.diff(ref.intervals)  # the shares of the boundary: circles and paths at their lengths
+    assert lengths[0] / lengths[1] == pytest.approx(2 * np.pi * np.sin(0.1) / (0.5 - 0.2))
+
+
+def test_reference_surface_rejects():
+    with pytest.raises(ValueError, match="genus must be an integer >= 1"):
+        surface.reference_surface(0)
+    with pytest.raises(ValueError, match="the holes must not overlap"):
+        surface.reference_surface(2, radius=0.5)
+    with pytest.raises(ValueError, match="the holes must not overlap"):
+        surface.reference_surface(1, longitudes=[0.5, 0.1])
+    with pytest.raises(ValueError, match="longitudes must give the 4 centres"):
+        surface.reference_surface(2, longitudes=[0, 1, 2])
+    with pytest.raises(ValueError, match="spacing must lie between 0 and"):
+        surface.reference_surface(2, spacing=0.5)
+    for samples in [([0, 12], [0.0, 0.5]), ([0, 1], [0.0, 1.0]), ([0, 1], [0.0]), ([0.0, 1.0], [0.0, 0.5])]:
+        with pytest.raises(ValueError, match="samples must be two arrays"):
+            surface.reference_surface(2, samples=samples)
+
+
+@lru_cache(maxsize=None)
+def _sphere_part(name):
+    return surface.sphere_part(_net(name))
+
+
+def _sphere_problems(part, lattice):
+    """What is wrong with a sphere part, as a list."""
+    net, ref, xyz, g = part.net, part.reference, part.xyz, part.genus
+    mesh, problems = net.mesh, _reference_problems(part.reference)
+    if not np.allclose(np.linalg.norm(xyz, axis=1), 1, atol=1e-14):
+        problems.append("the vertices are not on the unit sphere")
+
+    # The boundary of the net is part of that of the reference surface in the unit disk, vertex for vertex and in
+    # order.  The reference surface has more vertices only where the net leaves gaps wider than pi / 4 on a circle.
+    from scipy.spatial import cKDTree
+    gap, at = cKDTree(ref.xy[ref.boundary]).query(part.xy[net.boundary])
+    if gap.max() > 1e-12 or not (np.diff((at - at[0]) % len(ref.boundary)) > 0).all():
+        problems.append("the boundary of the net is not part of that of the reference surface in the unit disk")
+    elif not np.allclose(xyz[net.boundary], ref.points[ref.origin[ref.boundary[at]]], atol=1e-12):
+        problems.append("the boundary of the net is not where the reference surface has it")
+    else:  # a side along the boundary of the net that is a side of the reference surface goes onto it
+        side = (np.roll(at, -1) - at) % len(ref.boundary) == 1
+        u, w = net.boundary[side], np.roll(net.boundary, -1)[side]
+        along = np.array([0.01, 0.5, 0.99])[None, :, None]
+        mapped = surface._to_sphere(ref, (part.xy[u][:, None] + along * (part.xy[w] - part.xy[u])[:, None]).reshape(
+            -1, 2)).reshape(len(u), 3, 3)
+        ahead = np.einsum("kij,kj->ki", mapped - xyz[u][:, None], xyz[w] - xyz[u])
+        if np.abs(np.einsum("kij,kj->ki", mapped, np.cross(xyz[u], xyz[w]))).max() > 1e-12 or not (
+                (ahead > 0) & (ahead < ((xyz[w] - xyz[u]) ** 2).sum(axis=1)[:, None])).all():
+            problems.append("a side along the boundary of the net does not go onto the boundary of the reference "
+                            "surface")
+    q = part.xy[net.triangles]
+    u, v = q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]
+    if not ((u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]) > 0).all():
+        problems.append("the map of the net onto the unit disk folds")
+
+    # Copies: those of a vertex off the meridians at one point, those of a vertex of meridian k on A_k and on B_k
+    meridian = np.full(len(mesh.kind), -1)
+    for k in range(g):
+        meridian[net.handles[net.chain.holes[2 * k, 0]].meridian.vertices] = k  # handle k along the chain
+    off = meridian[net.origin] < 0
+    order = np.lexsort((part.hole, net.origin))
+    same = (net.origin[order][1:] == net.origin[order][:-1]) & (part.hole[order][1:] == part.hole[order][:-1])
+    if np.abs(xyz[order][1:][same] - xyz[order][:-1][same]).max(initial=0) > 1e-12:
+        problems.append("the copies of a vertex on the same hole or off the holes are not at the same point")
+    if (part.hole[off] != -1).any() or not np.isnan(part.angle[off]).all() or (
+            part.hole[~off] // 2 != meridian[net.origin[~off]]).any():
+        problems.append("the vertices on the holes are not the copies of the meridians")
+    for k in range(g):
+        on = [np.unique(net.origin[part.hole == 2 * k + side]) for side in (0, 1)]
+        whole = len(net.handles[net.chain.holes[2 * k, 0]].meridian.vertices)
+        if not (np.array_equal(on[0], on[1]) and len(on[0]) == whole):
+            problems.append(f"handle {k} does not have every vertex of its meridian once on each of its holes")
+    hole = part.hole >= 0
+    angle, gap = _angles_on_holes(ref.longitudes, ref.radius, part.hole[hole], xyz[hole])
+    turned = np.abs(angle - part.angle[hole])
+    if gap.max(initial=0) > 1e-12 or np.minimum(turned, 2 * np.pi - turned).max(initial=0) > 1e-9:
+        problems.append("the vertices on the holes are not at their angles on their circles")
+
+    # Without a twist: a vertex at the angle a on A_k lies at pi - a on B_k, where the chain crosses every meridian
+    # it meets once (the paths between the handles arrive and leave at copies of the same vertex)
+    paths = net.chain.paths
+    if all(paths[j].vertices[-1] == paths[j + 2].vertices[0] for j in range(1, 2 * g - 3, 2)):
+        for k in range(g):
+            at = [dict(zip(net.origin[part.hole == 2 * k + side].tolist(), part.angle[part.hole == 2 * k + side]))
+                  for side in (0, 1)]
+            twist = np.array([(at[0][x] + at[1][x] - np.pi) % (2 * np.pi) for x in at[0]])
+            if np.minimum(twist, 2 * np.pi - twist).max() > 1e-9:
+                problems.append(f"handle {k} is glued with a twist")
+
+    # No vertex of the net lies inside the polygon that the boundary of the reference surface has on a hole.  (The
+    # net's triangles drawn flat between their corners are not checked: where the map stretches them, they fold.)
+    center, east, north = _hole_frames(ref.longitudes)
+    corner = ref.points[np.unique(ref.origin[ref.boundary])]  # each point once, the ends of the paths too
+    for h in range(2 * g):
+        on = np.abs(np.arccos(np.clip(corner @ center[h], -1, 1)) - ref.radius) < 1e-12
+        ring = corner[on][np.argsort(np.arctan2(corner[on] @ north, corner[on] @ east[h]))]  # counterclockwise
+        near = xyz[np.arccos(np.clip(xyz @ center[h], -1, 1)) < ref.radius]
+        inside = (near @ np.cross(ring, np.roll(ring, -1, axis=0)).T > 1e-12).all(axis=1)
+        if inside.any():
+            problems.append(f"{np.count_nonzero(inside)} vertices of the net lie inside hole {h}")
+
+    # The rotation system: around every site, the edges leave in the order of its neighbours, counterclockwise as seen
+    # from outside.  Their directions are taken a tiny step along the first piece of every edge, in the unit disk.
+    p = len(lattice.nbrs[0])
+    tri_of_edge = np.argsort(mesh.tri_edges.ravel(), kind="stable") // 3
+    sites, steps = [], []
+    for c, row in enumerate(lattice.sides):
+        for e in row:
+            first = 0 if mesh.polylines[e, 0] == c else -1
+            w, piece = mesh.polylines[e, 1 if first == 0 else -2], mesh.polyline_edges[e, first]
+            t = tri_of_edge[2 * piece]
+            corners = mesh.triangles[t].tolist()
+            a, b = net.triangles[t, corners.index(c)], net.triangles[t, corners.index(w)]
+            sites.append(a)
+            steps.append(part.xy[a] + 1e-6 * (part.xy[b] - part.xy[a]))
+    site = xyz[sites].reshape(-1, p, 3)[:, 0]
+    away = surface._to_sphere(ref, np.array(steps)).reshape(-1, p, 3) - site[:, None]
+    first = away[:, 0] / np.linalg.norm(away[:, 0], axis=1, keepdims=True)
+    turn = np.arctan2(np.einsum("ckj,cj->ck", away, np.cross(site, first)), np.einsum("ckj,cj->ck", away, first))
+    turn = turn % (2 * np.pi)
+    turn[:, 0] = 0
+    wrong = np.count_nonzero((np.diff(turn, axis=1) <= 0).any(axis=1))
+    if wrong:
+        problems.append(f"the edges leave {wrong} sites in the wrong order")
+    return problems
+
+
+SPHERE_PARTS = ["square torus 4x4", "hexagonal torus {6,3}", "R2.1", "R3.1*", "R3.1", "R4.2", "R4.6"]
+
+
+@pytest.mark.parametrize("name", SPHERE_PARTS)
+def test_sphere_part(name):
+    part = _sphere_part(name)
+    assert part.genus == LATTICES[name][1] and part.net is _net(name)
+    assert _sphere_problems(part, _lattice(name)) == []
+
+
+def test_sphere_part_is_deterministic():
+    a, b = _sphere_part("R2.1"), surface.sphere_part(_lattice("R2.1"))
+    for x, y in [(a.xy, b.xy), (a.xyz, b.xyz), (a.hole, b.hole), (a.angle, b.angle), (a.reference.xy, b.reference.xy)]:
+        np.testing.assert_array_equal(x, y)
+
+
+def test_sphere_part_of_a_coarse_mesh():
+    """R3.5 refined twice has short meridians: the polygons on its holes cut a little into the circles."""
+    net = surface.net(_lattice("R3.5"))
+    part = surface.sphere_part(net, radius=0.3)
+    assert part.reference.radius == 0.3
+    assert _sphere_problems(part, _lattice("R3.5")) == []
+
+
+def test_sphere_part_rejects():
+    with pytest.raises(ValueError, match="genus >= 1; this one is a sphere"):
+        surface.sphere_part(_lattice("cube {4,3}"))
+    with pytest.raises(ValueError, match="the holes must not overlap"):
+        surface.sphere_part(_net("R2.1"), radius=1.0)
+
+
+def test_locate_points_on_and_just_outside_the_boundary():
+    """The trapezoid map may miss points on the boundary or outside it by a rounding error; they get the nearest
+    triangle, with barycentric coordinates raised to zero and summing to one."""
+    xy = np.array([[0.0, 0.0], [1, 0], [1, 1], [0, 1], [0.5, 0.5]])
+    triangles = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    points = np.array([[0.5, 0.25], [1.0, 0.5], [1 + 1e-13, 0.5], [0.5, -1e-12], [-1e-9, 1 + 1e-9]])
+    found, weights = surface._locate(xy, triangles, points)
+    assert found.tolist()[:4] == [0, 1, 1, 0] and found[4] in (2, 3)
+    assert (weights >= 0).all() and np.allclose(weights.sum(axis=1), 1)
+    assert np.allclose(np.einsum("ki,kij->kj", weights, xy[triangles[found]]), points, atol=1e-8)
+
+
+def test_locate_points_on_a_crowded_boundary():
+    """A square with 200 short edges along the middle of its bottom side, all in triangles with the apex (0.5, 0.5).
+    The centroids of these triangles crowd towards the middle, so dozens of wrong triangles have their centroids
+    nearer to a point on the bottom side than the right one; the walk still finds the triangle the point lies in."""
+    count = 200
+    bottom = np.stack([np.linspace(0.4, 0.6, count + 1), np.zeros(count + 1)], axis=1)
+    xy = np.concatenate([[[0.0, 0.0], [1, 0], [1, 1], [0, 1], [0.5, 0.5]], bottom])
+    fan = [[5 + i, 6 + i, 4] for i in range(count)]
+    triangles = np.array(fan + [[0, 5, 4], [5 + count, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    x = 0.4 + 0.2 * (np.arange(30, 170, 7) + 0.5) / count  # the middles of some short edges
+    points = np.concatenate([np.stack([x, np.zeros_like(x)], axis=1), np.stack([x, np.full_like(x, -1e-13)], axis=1)])
+    found, weights = surface._locate(xy, triangles, points)
+    assert (surface._barycentric(points, xy[triangles[found]]).min(axis=1) > -1e-9).all()
+    assert np.allclose(np.einsum("ki,kij->kj", weights, xy[triangles[found]]), points, atol=1e-12)

@@ -1,9 +1,9 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: milestones 0–3 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
-`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`; `plot_net` in
-`src/hypertiling/graphics/pbc3d.py`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices
-(`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
+Status: milestones 0–4 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `sphere_part`;
+`plot_net` in `src/hypertiling/graphics/pbc3d.py`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope:
+simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
 
 ## 1. What `hypertiling.pbc` already provides
 
@@ -191,6 +191,26 @@ differently:
   flattening z, wider or shorter handles, and so on. Squashed far enough, it becomes a pancake with g
   holes in a ring. A row-of-tori "pretzel" would need a different reference surface (§4.5 only).
 
+As built (milestone 4):
+
+* `reference_surface(genus, *, radius, longitudes, spacing, samples)` returns a `ReferenceSurface`. Default layout:
+  pair k centred at longitude 2π(k + ½)/g − π, A_k and B_k at ∓δ around it with δ = min(π/(2g), ½), and holes of
+  radius δ/2 (ρ = 0.25 up to g = 3, about 0.08 at g = 10). The uncut part of the equator, from B_g to A_1, is at the
+  back (longitude π). `longitudes` and `radius` give any other layout with disjoint holes on the equator.
+* Points: samples on the circles and along the chain, the 2g hole centres (for the cap fans), and Fibonacci points
+  elsewhere, in levels of doubling spacing (s, 2s, … up to 0.08) further from the cuts. Every hole and every path
+  keeps a margin clear, 0.7 × max(s, its widest gap between samples). Then the cap through a hole centre and two
+  neighbouring circle samples, and the smallest cap through two neighbouring chain samples, are empty, so the hull keeps
+  the circles and the chain as edges (asserted). `_cut` (from milestone 3) cuts the hull along circles and chain, and
+  the fans go.
+* Orientation: with the chain running east, the left side of a path is its northern side, and the boundary goes
+  clockwise around every hole as seen from outside. Then the boundary, with the disk on its left, runs in the order of
+  `segment_labels(g)`, as in the net. So the net's orientation becomes the outward one, and nothing needs mirroring
+  (the last bullet of §4.6 is moot).
+* Angles on a hole: counterclockwise from the east as seen from outside; path h leaves hole h at 0, path h − 1
+  arrives at π.
+* Size: about 2.5k points for g = 1, 9k for g = 10 (0.6 s). Up to g = 10 the single row of holes works.
+
 ### 4.6 Disk maps and composition
 
 * Give each boundary segment the same interval of the unit circle for D and D_ref (proportional to the
@@ -203,6 +223,58 @@ differently:
   positions barycentrically and normalise onto the sphere. Hole arcs map to exact circle angles.
 * If D comes out mirrored relative to D_ref, reflect one of the two disks. This is harmless: Conder's maps
   are reflexible, so the mirror image is the same lattice.
+
+As built (milestone 4):
+
+* `sphere_part(net)` returns a `SpherePart`: per vertex of the net, `xy` (the second Floater map of D, on the
+  intervals of D_ref), `xyz` on the unit sphere, and for the vertices on a hole circle `hole` (numbered along the chain)
+  and `angle`; plus the net and the reference surface.
+* **D_ref depends on D after all** (no "depends only on g; cache it"): the boundary of D_ref has a vertex exactly where
+  D has one. Two reasons. First, with extra samples in between, a boundary edge of D would map through the inside of
+  D_ref: the two sides of a chain edge would come apart between their ends, and slivers would open along the holes.
+  Second, the polygons of D and D_ref in the unit disk are then the same, so every inner point of D lies inside D_ref's
+  polygon. The exception: gaps wider than π/4 on a circle (0.25 along a path) get evenly spaced extra samples, without
+  which the cap fan degenerates. 31 of the 76 nets get some: a meridian arc of a few edges can get a whole half circle,
+  most of all where a relaxed chain meets a meridian next to the loop. An edge of D across such a gap runs through the
+  inside of D_ref, a little away from the hole; it is a meridian edge, never a lattice edge.
+* A_1 and B_g, which the boundary goes around whole, are split at the copy of the vertex where the chain leaves B_1
+  (reaches A_g); it goes to the angle π on A_1 (0 on B_g). With that, every vertex of a meridian lies at the angle a on
+  A_k and π − a on B_k, for every handle and exactly (1e-15), whenever the chain keeps the twin rule. Handles of relaxed
+  chains twist.
+* Point location: matplotlib's `TrapezoidMapTriFinder` (matplotlib is a core dependency, imported lazily). It misses
+  points on the boundary. These, and any point not inside the triangle it returns, walk there from a triangle at the
+  nearest vertex, across edges with a negative barycentric coordinate (stochastic visibility walk), and stop at the
+  boundary if they would leave the disk. Guessing the triangle from the nearest centroids is not enough: along crowded
+  parts of the chain the triangles of D_ref are long and thin (R10.1 put an edge of a site on the wrong side that
+  way). The vertices of D's boundary are not located but placed analytically.
+* Certificates: both Floater maps positive, and D_ref's triangles face outwards and cover the sphere outside the
+  holes once, so the composite map is one to one and keeps the orientation. The tests check from the geometry alone:
+  D's boundary is part of D_ref's, vertex for vertex and in order, and points on the sides they share go onto the
+  boundary (the equator, or the great circle through two vertices of a hole); no vertex of D lies inside the polygon of
+  a hole; the copies of a vertex off the meridians coincide; the meridian vertices sit at their angles on their
+  circles; around every site the edges leave in the order of `nbrs[c]`, counterclockwise from outside (directions a
+  step of 1e-6 along each edge in the disk). D's flat triangles are not checked (next bullet).
+* Finding: **flat triangles fold.** Drawn as flat triangles between their mapped corners, 2–13% of D's triangles fold
+  (R2.1: 32 of 1536, R3.1\*: 139 of 5376, R4.2: 467 of 3840). Many of D's triangles are thin in the unit disk (aspect
+  up to ~700) and straddle kinks of the piecewise-linear map of D_ref. Subdividing them in the disk does not help, and
+  neither does a finer D_ref. The pointwise map is fine, so draw lattice edges as densified curves (§4.8) and the
+  surface from D_ref's own mesh coloured by site, not from D's flat triangles. Relaxation (milestone 7) should remove
+  most folds.
+* Finding: **uneven spacing is strong for g ≥ 3.** For R3.1\*, lattice edges are stretched by factors from 0.3 to 2.4
+  (5% to 95%), and edges bunch along the equator next to the holes. In D the loops are as long as the meridians
+  (4.3 each); on D_ref a loop arc is a third as long as the circle of a hole (0.5 against 1.55). Other intervals leave
+  the spread as it is and fold more: with D's own lengths 15–70% more (R4.2, R2.1), with the geometric mean of the two
+  in between. A reference layout matched to D's lengths is mixed (folds of R3.1\* 139 → 55, of R2.1 32 → 44). Most of
+  the distortion comes from putting a hyperbolic surface onto a sphere, not from the boundary. → milestone 7.
+  The worst case is R10.3: one of its loops is 28 long (its meridians about 6), so on each side it takes 6.1% of D's
+  boundary but 1.0% of D_ref's. Lattice edges are then stretched by 0.014 to 5 (5% to 95%), and single triangles of D
+  span up to 160° of the sphere, whatever the intervals. Shorter loops (milestone 3's search) would help here.
+* Sweep: every one of the 76 simple lattices of genus ≤ 10 that gets a net gets a sphere part that passes all the
+  checks above, in at most 1.6 s (R10.1, 88k vertices in the net); the net dominates. The slow test
+  `test_sweep_nets_up_to_genus_10` now checks the sphere parts too, but it fails already at fc8e87c (milestone 3):
+  `_net_problems` asserts that the spine leaves B_k from the twin of its arrival at A_k, and the relaxed chains of 18
+  lattices do not (`chain` drops that rule on purpose). To decide: record the level of relaxation in `Chain` and
+  assert the rule only for strict chains, or drop the assertion.
 
 ### 4.7 Handles
 
@@ -227,9 +299,9 @@ differently:
 
 ## 5. Code layout and API
 
-* `src/hypertiling/pbc/surface.py` (numpy/scipy only): `flag_mesh`, `refine`, `tree_cotree`, `meridians`,
-  `cut`, `chain`, `reference_surface(g)`, `floater`, and the entry point
-  `embed(lattice, genus, *, refine=2, seed=0) -> SurfaceEmbedding`. `embed` also accepts a
+* `src/hypertiling/pbc/surface.py` (numpy/scipy, plus matplotlib's triangle finder): `flag_mesh`, `refine`,
+  `tree_cotree`, `meridians`, `cut`, `chain`, `reference_surface(g)`, `floater`, `sphere_part` (done), and the entry
+  point `embed(lattice, genus, *, refine=2, seed=0) -> SurfaceEmbedding`. `embed` also accepts a
   `HyperbolicPBCGraph`.
 * `SurfaceEmbedding` (NamedTuple): `site_xyz (n,3)`, `edges` [(c, d, polyline xyz)], `surface` (vertices,
   triangles, site of each triangle), `tubes`, `meridians` (for overlays), `net` (disk coordinates and
@@ -264,7 +336,8 @@ differently:
 1. Flag mesh, refinement and polylines; tests on tori and menu items. Done.
 2. Tree–cotree and meridians. Done.
 3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net). Done, see "As built" in §4.4.
-4. Reference surface, Floater maps and composition → the sphere part with holes.
+4. Reference surface, Floater maps and composition → the sphere part with holes. Done, see "As built" in §4.5 and
+   §4.6.
 5. Handles and the curves on them; the end-to-end rotation-system test.
 6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2).
 7. Polish: flip-checked tangential relaxation for even site spacing, several rows of holes for g > 8,
@@ -273,7 +346,8 @@ differently:
 ## 8. Risks and fallbacks
 
 * **Uneven spacing** (Tutte/Floater crowding): use mean-value weights from intrinsic lengths, tune the
-  boundary intervals, then relax in milestone 7. This affects looks, not correctness.
+  boundary intervals, then relax in milestone 7. This affects looks, not correctness. Measured in milestone 4 (§4.6):
+  strong for g ≥ 3, barely touched by the intervals, and the flat triangles of D fold where it is strongest.
 * **Cut search fails on a coarse mesh:** refine and retry (bounded number of times), then fail with a
   clear message. Built into `net`; see §4.4 "As built" for which lattices still fail and how slow refine 4 is.
 * **Handle twist:** short meridians and the least-twist lift keep it small. An edge may still wind once

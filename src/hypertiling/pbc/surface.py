@@ -26,6 +26,11 @@ towards drawing the lattice on a sphere with g handles.
 of paths made of the loops and of a path that runs from handle to handle, and :func:`cut` cuts a mesh open along
 edges.  :func:`net` puts it together: it cuts the surface along the meridians and the chain into a disk and maps that
 onto the unit disk with :func:`floater`, a net of the surface (drawn by :func:`hypertiling.graphics.pbc3d.plot_net`).
+
+:func:`reference_surface` makes the sphere with 2g round holes on its equator that the surface is drawn on, cut open
+along a chain on the equator into a disk with the same segments along its boundary as a net.  :func:`sphere_part` maps
+both disks onto the unit disk with the same arcs for the same segments and composes the two maps: it draws the surface
+cut along its meridians on the sphere, with the copies of every meridian on the circles of two holes.
 """
 
 import operator
@@ -1745,3 +1750,622 @@ def net(lattice, *, refine=2, max_refine=2, roots=8, seed=0):
     xy = floater(disk.triangles, lengths, _corner_angles(mesh.curvature, lengths), boundary,
                  np.stack([np.cos(angle), np.sin(angle)], axis=1))
     return Net(mesh, found, paths, disk.triangles, disk.origin, boundary, segments, xy)
+
+
+# --- the reference sphere ----------------------------------------------------------------------------------------
+
+
+class ReferenceSurface(NamedTuple):
+    """The unit sphere with 2g round holes on its equator, cut open into a disk, made by :func:`reference_surface`.
+
+    This is the sphere part of the surface that :func:`sphere_part` draws a net on.  The holes are numbered along the
+    chain of a :class:`Net`, A_1 = 0, B_1 = 1, ..., A_g = 2g - 2, B_g = 2g - 1, with their centres eastwards along the
+    equator and A_k next to B_k.  The chain runs along the equator: path j from the east end of hole j to the west end
+    of hole j + 1.  Cut open along it, the sphere with holes is a disk whose boundary consists of the segments of
+    :func:`segment_labels`, in the same order around the disk as those of a net.  Seen from outside, the disk lies on
+    the left of its boundary, so the left side of a path is its northern side, and the boundary goes around every hole
+    clockwise.
+
+    A point on the circle of hole h is given by its angle on the circle, counterclockwise as seen from outside: 0 at
+    the east end, where path h leaves, pi / 2 at the north end and pi at the west end, where path h - 1 arrives.
+
+    Attributes
+    ----------
+    genus : int
+        The number g of pairs of holes.
+    longitudes : ndarray of float64, shape (2g,)
+        The longitudes of the centres of the holes, increasing.
+    radius : float
+        The angular radius of the holes.
+    intervals : ndarray of float64, shape (8g - 3,)
+        Segment s goes onto the arc of the unit circle from angle ``intervals[s]`` to ``intervals[s + 1]``, which is as
+        long as its share of the boundary; ``intervals[0]`` is 0 and ``intervals[-1]`` is 2 pi.
+    points : ndarray of float64, shape (P, 3)
+        The vertices of a triangulation of the sphere with holes, on the unit sphere: points along the circles of the
+        holes and along the chain, and points spread over the rest of the sphere (more densely near the holes).
+    triangles : ndarray of int64, shape (T, 3)
+        Its triangles, counterclockwise as seen from outside, with their corners numbered as vertices of the disk.
+    origin : ndarray of int64, shape (M,)
+        The point that every vertex of the disk is a copy of.  A point on the chain has two copies, one on either side.
+    boundary : ndarray of int64, shape (B,)
+        The vertices around the boundary of the disk, with the disk on their left, from the start of segment 0.
+    segments : ndarray of int64, shape (8g - 4,)
+        Where every segment starts in boundary, as for a :class:`Net`.
+    xy : ndarray of float64, shape (M, 2)
+        The disk mapped onto the unit disk by :func:`floater`, with the 3D lengths and angles of its triangles.  Every
+        segment lies on its interval, each vertex at its share of the length of the segment.
+    """
+
+    genus: int
+    longitudes: np.ndarray
+    radius: float
+    intervals: np.ndarray
+    points: np.ndarray
+    triangles: np.ndarray
+    origin: np.ndarray
+    boundary: np.ndarray
+    segments: np.ndarray
+    xy: np.ndarray
+
+    @property
+    def centers(self):
+        """The centres of the holes on the unit sphere, shape (2g, 3)."""
+        return np.stack([np.cos(self.longitudes), np.sin(self.longitudes), np.zeros(len(self.longitudes))], axis=1)
+
+    @property
+    def labels(self):
+        """The labels of the segments, :func:`segment_labels` of the genus."""
+        return segment_labels(self.genus)
+
+
+class _Triangulation(NamedTuple):
+    """The triangles, edges and edges of the triangles of a closed triangulation: as much of a SurfaceMesh as _rotation
+    and _cut use."""
+
+    triangles: np.ndarray
+    tri_edges: np.ndarray
+    edges: np.ndarray
+
+
+def _triangulation(triangles):
+    """A closed triangulation with its edges numbered: every pair of neighbouring vertices once, the smaller first."""
+    pairs = np.sort(np.stack([triangles, np.roll(triangles, -1, axis=1)], axis=2).reshape(-1, 2), axis=1)
+    edges, index = np.unique(pairs, axis=0, return_inverse=True)
+    return _Triangulation(triangles, index.reshape(-1, 3), edges)
+
+
+def _edges_between(edges, n_vertices, a, b):
+    """The numbers of the edges between the vertices a[k] and b[k] of a simplicial mesh, or -1 where there is none."""
+    keys = edges.min(axis=1) * n_vertices + edges.max(axis=1)
+    order = np.argsort(keys)
+    wanted = np.minimum(a, b) * n_vertices + np.maximum(a, b)
+    at = np.minimum(np.searchsorted(keys[order], wanted), len(keys) - 1)
+    return np.where(keys[order[at]] == wanted, order[at], -1)
+
+
+def _segment_table(genus):
+    """Where the segments of segment_labels(genus) run, on a reference surface.
+
+    Returns is_hole, index, start and span, arrays over the segments.  A hole segment runs around hole index from the
+    angle start to start + span, clockwise as seen from outside (span is -pi or -2 pi).  A path segment runs along path
+    index from start to start + span, where 0 is the end of the path at the hole it leaves and 1 the end at the hole it
+    reaches (span is 1 or -1).
+    """
+    labels = segment_labels(genus)
+    is_hole = np.array([kind == "hole" for kind, _, _ in labels])
+    index = np.array([h for _, h, _ in labels], dtype=np.int64)
+    start, span = np.empty(len(labels)), np.empty(len(labels))
+    for s, (kind, h, part) in enumerate(labels):
+        if kind == "hole":  # A_1 starts and ends where path 0 leaves it (east), every other hole where a path arrives
+            start[s] = 0.0 if part == "right" or (part == "all" and h == 0) else np.pi
+            span[s] = -2 * np.pi if part == "all" else -np.pi
+        else:
+            start[s], span[s] = (0.0, 1.0) if part == "left" else (1.0, -1.0)
+    return is_hole, index, start, span
+
+
+def _hole_points(longitudes, radius, holes, angles):
+    """The points at some angles on the circles of some holes (angle 0 at the east end, pi / 2 at the north end)."""
+    lon = longitudes[holes]
+    across = np.sin(radius) * np.cos(angles)  # eastwards from the centre of the hole
+    return np.stack([np.cos(radius) * np.cos(lon) - across * np.sin(lon),
+                     np.cos(radius) * np.sin(lon) + across * np.cos(lon),
+                     np.sin(radius) * np.sin(angles)], axis=-1)
+
+
+def _path_points(longitudes, radius, paths, t):
+    """The points at the fractions t of some paths of the chain along the equator (0 where the path leaves its hole)."""
+    lon = longitudes[paths] + radius + t * (longitudes[paths + 1] - longitudes[paths] - 2 * radius)
+    return np.stack([np.cos(lon), np.sin(lon), np.zeros_like(lon)], axis=-1)
+
+
+def _segment_points(reference, segment, frac):
+    """The points at the fractions frac of the segments segment of the boundary of a reference surface."""
+    is_hole, index, start, span = _segment_table(reference.genus)
+    param = start[segment] + frac * span[segment]
+    hole = is_hole[segment]
+    points = np.empty((len(segment), 3))
+    points[hole] = _hole_points(reference.longitudes, reference.radius, index[segment[hole]], param[hole])
+    points[~hole] = _path_points(reference.longitudes, reference.radius, index[segment[~hole]], param[~hole])
+    return points
+
+
+def _distinct(values, period=None):
+    """Sorted sample positions along a circle (angles with the given period) or a path, those closer than 1e-9 to the
+    one before them (around the circle) dropped."""
+    values = np.sort(np.asarray(values, dtype=float))
+    if len(values) > 1:
+        apart = np.diff(values, append=values[0] + period if period else np.inf) > 1e-9
+        values = values[apart] if apart.any() else values[:1]
+    return values
+
+
+def _filled(values, widest, period=None):
+    """Sorted sample positions along a circle (angles with the given period) or a path (fractions between its ends 0
+    and 1, which are not among them), with evenly spaced ones added in every gap wider than widest."""
+    ends = np.concatenate([values, [values[0] + period]]) if period else np.concatenate([[0.0], values, [1.0]])
+    gaps = np.diff(ends)
+    more = np.ceil(gaps / widest).astype(np.int64) - 1
+    fill = np.concatenate([ends[k] + gaps[k] * np.arange(1, m + 1) / (m + 1) for k, m in enumerate(more) if m > 0]
+                          + [np.zeros(0)])
+    return np.sort(np.concatenate([values, fill % period if period else fill]))
+
+
+def _fibonacci(count):
+    """count points spread evenly over the unit sphere, along a Fibonacci spiral."""
+    k = np.arange(count) + 0.5
+    z = 1 - 2 * k / count
+    turn = np.pi * (3 - np.sqrt(5)) * k
+    r = np.sqrt(1 - z * z)
+    return np.stack([r * np.cos(turn), r * np.sin(turn), z], axis=1)
+
+
+def _clearance(points, longitudes, radius, hole_margin, path_margin):
+    """How far points on the unit sphere are from the holes and the paths of a reference surface.
+
+    Returns the angular distance of every point to the nearest hole or path, and its slack: the least of its distances
+    to every hole and path, less the margin that this hole or path keeps clear around it.
+    """
+    centers = np.stack([np.cos(longitudes), np.sin(longitudes), np.zeros(len(longitudes))], axis=1)
+    to_holes = np.arccos(np.clip(points @ centers.T, -1, 1)) - radius
+    distance, slack = to_holes.min(axis=1), (to_holes - hole_margin).min(axis=1)
+    lon = np.arctan2(points[:, 1], points[:, 0])
+    lat = np.abs(np.arcsin(np.clip(points[:, 2], -1, 1)))
+    for a, b, margin in zip(longitudes[:-1] + radius, longitudes[1:] - radius, path_margin):
+        along = (lon - a) % (2 * np.pi) <= b - a
+        distance = np.where(along, np.minimum(distance, lat), distance)
+        slack = np.where(along, np.minimum(slack, lat - margin), slack)
+    return distance, slack
+
+
+_COARSE = 0.08  # the spacing of the points of a reference surface far from its holes and its chain
+
+
+def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samples=None):
+    """The unit sphere with 2g round holes on its equator, cut open along a chain of paths into a disk.
+
+    The holes come in g pairs, A_k next to B_k, by default spaced evenly around the equator; the chain runs eastwards
+    along it from A_1 to B_g, see :class:`ReferenceSurface`.  The sphere is triangulated through points along the
+    circles of the holes and along the chain, evenly spaced or as given, and points spread along Fibonacci spirals
+    elsewhere, as densely near the holes and the chain and more sparsely further away.  Their convex hull is a
+    triangulation of the sphere that keeps the circles and the chain as edges, because the other points keep clear of
+    them.  Without the triangles inside the holes and cut along the chain, it is a disk, which :func:`floater` maps onto
+    the unit disk.
+
+    Parameters
+    ----------
+    genus : int
+        The number g >= 1 of pairs of holes.
+    radius : float, optional
+        The angular radius of the holes.  By default a quarter of the angle between the centres of A_k and B_k.
+    longitudes : array_like of float, shape (2g,), optional
+        The longitudes of the centres of the holes, increasing and less than 2 pi apart from first to last.
+        Neighbouring holes, also B_g and A_1 around the back, must keep more than 2 radius apart.  By default the pairs
+        are spaced evenly, with pi / (2g) between the centres of A_k and B_k, at most 1, and as much again between B_k
+        and A_(k + 1).
+    spacing : float, optional
+        The angular spacing of the points along the circles and the chain (unless samples are given), and of the points
+        nearest to them.  By default 1/32 of the circumference of a hole, at most 0.04.
+    samples : tuple of two array_like, optional
+        The points along the boundary of the disk, in place of evenly spaced ones: the segments they lie on and their
+        fractions along these segments, from 0 at the start of a segment towards 1 at its end, as :func:`sphere_part`
+        finds them for the vertices along the boundary of a net.  A point on a path counts for both sides of it.  The
+        ends of the paths are added if missing, and so are evenly spaced points in every gap wider than pi / 4 on a
+        circle or 0.25 along a path: the triangulation needs them to keep the circles and the chain as edges.
+
+    Returns
+    -------
+    ReferenceSurface
+
+    Raises
+    ------
+    ValueError
+        If genus is not an integer >= 1, radius or spacing is out of range, or samples are not on the boundary.
+
+    Examples
+    --------
+    >>> ref = reference_surface(2)
+    >>> len(ref.segments), len(ref.intervals), bool(np.allclose(np.linalg.norm(ref.points, axis=1), 1))
+    (12, 13, True)
+    """
+    genus = _at_least(genus, 1, "genus")
+    n_holes, n_paths = 2 * genus, 2 * genus - 1
+    if longitudes is None:
+        spread = min(np.pi / (2 * genus), 0.5)  # half the angle between the centres of A_k and B_k
+        middle = 2 * np.pi * (np.arange(genus) + 0.5) / genus - np.pi
+        longitudes = np.stack([middle - spread, middle + spread], axis=1).ravel()
+    longitudes = np.asarray(longitudes, dtype=float)
+    if longitudes.shape != (n_holes,):
+        raise ValueError(f"[hypertiling] Error: longitudes must give the {n_holes} centres of the holes.")
+    gaps = np.diff(np.append(longitudes, longitudes[0] + 2 * np.pi))  # from every hole to the next, B_g to A_1 last
+    if radius is None:
+        radius = (longitudes[1] - longitudes[0]) / 4
+    if not (radius > 0 and (gaps > 2 * radius).all() and radius < np.pi / 2):
+        raise ValueError("[hypertiling] Error: the holes must not overlap: radius must be positive and the longitudes "
+                         "increasing, more than 2 radius apart, also from the last around to the first.")
+    if spacing is None:
+        spacing = min(0.04, 2 * np.pi * np.sin(radius) / 32)
+    if not 0 < spacing <= _COARSE:
+        raise ValueError(f"[hypertiling] Error: spacing must lie between 0 and {_COARSE}.")
+    radius, spacing = float(radius), float(spacing)
+    is_hole, index, start, span = _segment_table(genus)
+    arc = np.diff(longitudes) - 2 * radius  # the length of every path
+    length = np.where(is_hole, -span * np.sin(radius), arc[np.minimum(index, n_paths - 1)])
+    intervals = 2 * np.pi * np.concatenate([[0.0], np.cumsum(length)]) / length.sum()
+
+    # The samples along the circles and the paths: evenly spaced ones, or the given ones with the ends of every path.
+    junctions = [[0.0] * (h < n_holes - 1) + [np.pi] * (h > 0) for h in range(n_holes)]  # where paths leave, arrive
+    if samples is None:
+        n_circle = max(16, 2 * int(np.ceil(np.pi * np.sin(radius) / spacing)))  # even: 0 and pi among them
+        angles = [np.pi * (2 * np.arange(n_circle) / n_circle) for _ in range(n_holes)]
+        steps = np.maximum(1, np.ceil(arc / spacing).astype(np.int64))
+        fractions = [np.arange(1, m) / m for m in steps]
+    else:
+        segment, frac = (np.asarray(x) for x in samples)
+        if (segment.shape != frac.shape or segment.ndim != 1 or not np.issubdtype(segment.dtype, np.integer)
+                or (len(segment) and (segment.min() < 0 or segment.max() >= len(is_hole)))
+                or not ((frac >= 0) & (frac < 1)).all()):
+            raise ValueError(f"[hypertiling] Error: samples must be two arrays of the same length: segments from 0 to "
+                             f"{len(is_hole) - 1} and fractions from 0 to below 1.")
+        param = start[segment] + frac * span[segment]
+        on_hole, on_path = is_hole[segment], ~is_hole[segment]
+        angles, fractions = [], []
+        for h in range(n_holes):
+            a = np.concatenate([junctions[h], param[on_hole & (index[segment] == h)] % (2 * np.pi)])
+            angles.append(_filled(_distinct(a, 2 * np.pi), np.pi / 4, 2 * np.pi))
+        for j in range(n_paths):
+            t = param[on_path & (index[segment] == j)]
+            fractions.append(_filled(_distinct(t[(t > 1e-9) & (t < 1 - 1e-9)]), 0.25 / arc[j]))
+    angles = [a % (2 * np.pi) for a in angles]
+
+    # The points: the centres of the holes (gone with the triangles inside the holes), the circles, the insides of the
+    # paths, and Fibonacci points at spacing, 2 spacing, ... further and further away from them.  Every hole and path
+    # keeps a margin clear: 0.7 times its widest gap between samples, or 0.7 spacing.  Then the smallest cap through
+    # two neighbouring samples of a path, and the cap through the centre of a hole and two neighbouring samples on its
+    # circle, are empty; so these samples are neighbours in the Delaunay triangulation.
+    counts = np.cumsum([n_holes] + [len(a) for a in angles] + [len(t) for t in fractions])
+    circles = [np.arange(counts[h], counts[h + 1]) for h in range(n_holes)]
+    inner = [np.arange(counts[n_holes + j], counts[n_holes + j + 1]) for j in range(n_paths)]
+    widest = [np.diff(a, append=a[0] + 2 * np.pi).max() for a in angles]  # the widest gap on every circle
+    hole_margin = np.array([0.7 * max(spacing, 2 * np.sin(radius) * np.sin(w / 2)) for w in widest])
+    path_margin = np.array([0.7 * max(spacing, np.diff(np.concatenate([[0.0], t, [1.0]])).max() * length)
+                            for t, length in zip(fractions, arc)])
+    from scipy.spatial import ConvexHull, cKDTree
+    spread_out, level, near = [], spacing, 0.0
+    far = 0.7 * spacing + 3 * spacing
+    while True:
+        cloud = _fibonacci(int(np.ceil(4 * np.pi / (np.sqrt(3) / 2 * level ** 2))))
+        distance, slack = _clearance(cloud, longitudes, radius, hole_margin, path_margin)
+        coarsest = 2 * level > _COARSE
+        cloud = cloud[(slack >= 0) & (distance >= near) & ((distance < far) | coarsest)]
+        if spread_out and len(spread_out[-1]) and len(cloud):  # where two levels meet, keep their points apart
+            cloud = cloud[cKDTree(spread_out[-1]).query(cloud)[0] >= level / 4]
+        spread_out.append(cloud)
+        if coarsest:
+            break
+        level *= 2
+        near, far = far, far + 3 * level
+    points = np.concatenate(
+        [np.stack([np.cos(longitudes), np.sin(longitudes), np.zeros(n_holes)], axis=1)]
+        + [_hole_points(longitudes, radius, np.full(len(a), h), a) for h, a in enumerate(angles)]
+        + [_path_points(longitudes, radius, np.full(len(t), j), t) for j, t in enumerate(fractions)]
+        + spread_out)
+    angle = np.full(len(points), np.nan)  # the angle of every point on a circle
+    t_of = np.full(len(points), np.nan)  # the fraction of every point along its path, the ends of the path included
+    for ids, a in zip(circles, angles):
+        angle[ids] = a
+    paths = []  # the points along every path, from end to end
+    for j, (ids, t) in enumerate(zip(inner, fractions)):
+        east, west = circles[j][0], circles[j + 1][np.flatnonzero(angles[j + 1] == np.pi)[0]]
+        t_of[ids], t_of[east], t_of[west] = t, 0.0, 1.0
+        paths.append(np.concatenate([[east], ids, [west]]))
+
+    # The convex hull of points on a sphere is their spherical Delaunay triangulation.
+    hull = ConvexHull(points)
+    triangles = hull.simplices.astype(np.int64)
+    p = points[triangles]
+    turned = np.einsum("ij,ij->i", p[:, 0], np.cross(p[:, 1], p[:, 2])) < 0
+    triangles[turned] = triangles[turned][:, ::-1]  # counterclockwise as seen from outside
+    mesh = _triangulation(triangles)
+    if len(hull.vertices) != len(points) or len(mesh.edges) != 3 * len(points) - 6:
+        raise RuntimeError("[hypertiling] Error: internal error: the points of the reference surface do not "
+                           "triangulate the sphere.")
+    hole_edge = np.full(len(mesh.edges), -1, dtype=np.int64)
+    path_edge = np.full(len(mesh.edges), -1, dtype=np.int64)
+    for h, ids in enumerate(circles):
+        found = _edges_between(mesh.edges, len(points), ids, np.roll(ids, -1))
+        if (found < 0).any():
+            raise RuntimeError("[hypertiling] Error: internal error: the triangulation of the reference surface misses "
+                               "a piece of the circle of a hole.")
+        hole_edge[found] = h
+    for j, ids in enumerate(paths):
+        found = _edges_between(mesh.edges, len(points), ids[:-1], ids[1:])
+        if (found < 0).any():
+            raise RuntimeError("[hypertiling] Error: internal error: the triangulation of the reference surface misses "
+                               "a piece of the chain.")
+        path_edge[found] = j
+
+    # Cut along the circles and the chain, and drop the triangles inside the holes (those at their centres).
+    cut_open = _cut(mesh, _rotation(mesh), (hole_edge >= 0) | (path_edge >= 0))
+    keep = (cut_open.origin[cut_open.triangles] >= n_holes).all(axis=1)
+    used = np.unique(cut_open.triangles[keep])
+    renumber = np.full(len(cut_open.origin), -1, dtype=np.int64)
+    renumber[used] = np.arange(len(used))
+    loops = [loop for loop in cut_open.boundary if keep[loop[0] // 3]]
+    if len(loops) != 1:
+        raise RuntimeError("[hypertiling] Error: internal error: the reference surface is not cut open into a disk.")
+    loop = loops[0]
+    corner = cut_open.triangles.ravel()
+    sides = loop - loop % 3 + (loop + 1) % 3  # where each side ends
+    u, w = cut_open.origin[corner[loop]], cut_open.origin[corner[sides]]
+    edge = mesh.tri_edges.ravel()[loop]
+    code_of = {label: s for s, label in enumerate(segment_labels(genus))}
+    code = np.empty(len(loop), dtype=np.int64)
+    for k in range(len(loop)):
+        h, j = hole_edge[edge[k]], path_edge[edge[k]]
+        if h >= 0:
+            part = "all" if h in (0, n_holes - 1) else ("left" if points[u[k], 2] + points[w[k], 2] > 0 else "right")
+            code[k] = code_of["hole", h, part]
+        else:
+            code[k] = code_of["path", j, "left" if t_of[w[k]] > t_of[u[k]] else "right"]
+    starts = np.flatnonzero(code != np.roll(code, 1))
+    first = starts[np.flatnonzero(code[starts] == 0)[0]]
+    starts = np.sort((starts - first) % len(loop))
+    if np.roll(code, -first)[starts].tolist() != list(range(len(is_hole))):
+        raise RuntimeError("[hypertiling] Error: internal error: the boundary of the reference surface is not in the "
+                           "order of the chain.")
+    boundary = renumber[np.roll(corner[loop], -first)]
+    origin = cut_open.origin[used]  # the centres of the holes, points 0 to 2g - 1, are no longer among them
+
+    # Every segment on its interval, every vertex at its share of the segment: its angle or fraction along it.
+    segment = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, len(loop))))
+    at = origin[boundary]
+    frac = np.where(is_hole[segment], ((start[segment] - angle[at]) % (2 * np.pi)) / -span[segment],
+                    (t_of[at] - start[segment]) / span[segment])
+    alpha = intervals[segment] + frac * np.diff(intervals)[segment]
+    triangles = renumber[cut_open.triangles[keep]]
+    corners = points[origin[triangles]]
+    lengths = np.linalg.norm(np.roll(corners, -1, axis=1) - corners, axis=2)
+    xy = floater(triangles, lengths, _corner_angles(0, lengths), boundary,
+                 np.stack([np.cos(alpha), np.sin(alpha)], axis=1))
+    return ReferenceSurface(genus, longitudes, radius, intervals, points[n_holes:], triangles, origin - n_holes,
+                            boundary, starts, xy)
+
+
+# --- the net on the sphere ---------------------------------------------------------------------------------------
+
+
+class SpherePart(NamedTuple):
+    """The surface of a lattice cut along the meridians of its handles, drawn on the unit sphere with 2g holes, made
+    by :func:`sphere_part`.
+
+    The vertices of the net (the surface cut open into a disk, see :class:`Net`) go onto the reference surface (see
+    :class:`ReferenceSurface`): every segment of the boundary onto the same segment there, each vertex at its share of
+    the length of the segment.  The copies of a meridian of handle k become the circles of the holes A_k and B_k, and
+    the two sides of every path of the chain come together again on the equator.  So the drawing is one of the
+    surface cut along its meridians only, a sphere with 2g holes; the handles that glue A_k to B_k come on top.
+
+    Attributes
+    ----------
+    net : Net
+        The net that is drawn.
+    reference : ReferenceSurface
+        The sphere with holes it is drawn on.  Its boundary has a vertex wherever the net has one.
+    xy : ndarray of float64, shape (M, 2)
+        The vertices of the net in the unit disk, mapped by :func:`floater` with the intrinsic angles and lengths, but
+        with the boundary on the intervals of the reference surface (unlike ``net.xy``, which follows the lengths of the
+        net).
+    xyz : ndarray of float64, shape (M, 3)
+        Every vertex of the net on the unit sphere, outside the holes: the vertices inside the net through the disk of
+        the reference surface, and those on its boundary right where their segment puts them.  The copies of a vertex
+        on the chain coincide; the copies of a vertex on the meridian of handle k lie on the circles of A_k and B_k.
+    hole : ndarray of int64, shape (M,)
+        For every vertex on the circle of a hole, the hole, numbered along the chain: A_1 = 0, B_1 = 1, ...,
+        B_g = 2g - 1.  -1 for every other vertex.
+    angle : ndarray of float64, shape (M,)
+        Where these vertices lie on their circle, as the angle in [0, 2 pi) of :class:`ReferenceSurface`; NaN for every
+        other vertex.  Where the chain does not stray from the middle of the meridians (see :func:`chain`), every vertex
+        of a meridian lies at the angle a on A_k and pi - a on B_k: A_k and B_k are glued like the ends of a tube bent
+        into an arch in the plane of the equator, without a twist.
+    """
+
+    net: Net
+    reference: ReferenceSurface
+    xy: np.ndarray
+    xyz: np.ndarray
+    hole: np.ndarray
+    angle: np.ndarray
+
+    @property
+    def genus(self):
+        """The genus of the surface."""
+        return self.net.genus
+
+
+def _net_fractions(net_):
+    """The segment and the fraction along it of every vertex along the boundary of a net.
+
+    Vertex boundary[i] starts a side in the segment, and its fraction is its share of the intrinsic length of the
+    segment, from 0 at the start of the segment.  The boundary goes all the way around A_1 and B_g, which the chain
+    meets only once.  For genus g >= 2, the fractions there run in two halves, split at the copy of the vertex where
+    the chain leaves B_1 or reaches A_g: that vertex goes to the angle pi on A_1 and 0 on B_g, opposite its copy on
+    the other hole of the handle, as for the holes in between.
+    """
+    mesh, genus, loop = net_.mesh, net_.genus, net_.boundary
+    side = mesh.lengths[_edges_between(mesh.edges, len(mesh.kind), net_.origin[loop], net_.origin[np.roll(loop, -1)])]
+    ends = np.append(net_.segments, len(loop))
+    segment = np.repeat(np.arange(len(net_.segments)), np.diff(ends))
+    knots = {}
+    if genus > 1:
+        knots = {0: net_.chain.paths[1].vertices[0], 4 * genus - 2: net_.chain.paths[2 * genus - 3].vertices[-1]}
+    frac = np.empty(len(loop))
+    for s in range(len(net_.segments)):
+        lo, hi = ends[s], ends[s + 1]
+        run = np.concatenate([[0.0], np.cumsum(side[lo:hi])])  # from the start of the segment to its vertices and end
+        if s in knots:
+            k = np.flatnonzero(net_.origin[loop[lo:hi]] == knots[s])[0]  # the knot is k sides into the segment
+            frac[lo:hi] = np.where(np.arange(hi - lo) < k, run[:-1] / run[k] / 2,
+                                   0.5 + (run[:-1] - run[k]) / (run[-1] - run[k]) / 2)
+        else:
+            frac[lo:hi] = run[:-1] / run[-1]
+    return segment, frac
+
+
+def _barycentric(points, corners):
+    """The barycentric coordinates of points (..., 2) in triangles with the given corners (..., 3, 2)."""
+    a = corners[..., 0, :]
+    u, v, w = corners[..., 1, :] - a, corners[..., 2, :] - a, points - a
+    area = u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+    b = (w[..., 0] * v[..., 1] - w[..., 1] * v[..., 0]) / area
+    c = (u[..., 0] * w[..., 1] - u[..., 1] * w[..., 0]) / area
+    return np.stack([1 - b - c, b, c], axis=-1)
+
+
+_INSIDE = 1e-9  # a point lies in a triangle if no barycentric coordinate is below -_INSIDE (rounding stays far above)
+
+
+def _walk(xy, triangles, neighbors, points, current, steps=10000):
+    """Walk from the triangles current towards the points through a triangulated convex polygon.
+
+    Every step crosses an edge of the triangle that has the point on its other side (one where the barycentric
+    coordinate of the opposite corner is negative) into the triangle there, chosen at random among such edges.  Chosen
+    at random, the walk ends with probability one, even where always taking the most negative coordinate would go round
+    in circles (Devillers, Pion and Teillaud 2002).  It stops where the point lies in the triangle, or where every edge
+    the point lies beyond is on the boundary: then the point is outside, by no more than a rounding error for the
+    points of this module.  neighbors[t, i] is the triangle across the edge from corner i to corner i + 1 of triangle
+    t, or -1 on the boundary.  Returns the triangles reached.
+    """
+    current = current.copy()
+    active = np.arange(len(points))
+    rng = np.random.default_rng(0)
+    for _ in range(steps):
+        bary = _barycentric(points[active], xy[triangles[current[active]]])
+        ahead = neighbors[current[active]][:, [1, 2, 0]]  # the triangle across the edge opposite every corner
+        open_ = (bary < -_INSIDE) & (ahead >= 0)
+        across = np.where(open_, rng.random(bary.shape), -1.0).argmax(axis=1)
+        rows = np.arange(len(active))
+        moving = open_[rows, across]
+        current[active[moving]] = ahead[rows, across][moving]
+        active = active[moving]
+        if not len(active):
+            return current
+    raise RuntimeError("[hypertiling] Error: internal error: a walk through a triangulation does not end.")
+
+
+def _locate(xy, triangles, points):
+    """The triangle of a triangulated convex polygon that every point lies in, and its barycentric coordinates there.
+
+    The triangles are found by matplotlib's trapezoid map.  A point it misses, one on the boundary or outside it by a
+    rounding error, or one that does not lie in the triangle found, walks there from a triangle at the nearest corner
+    (see _walk).  Barycentric coordinates below zero are then raised to zero, which moves a point outside onto the
+    boundary.
+    """
+    from matplotlib.tri import TrapezoidMapTriFinder, Triangulation
+
+    mesh = Triangulation(xy[:, 0], xy[:, 1], triangles)
+    found = np.asarray(TrapezoidMapTriFinder(mesh)(points[:, 0], points[:, 1]), dtype=np.int64)
+    missed = found < 0
+    missed[~missed] = _barycentric(points[~missed], xy[triangles[found[~missed]]]).min(axis=1) < -_INSIDE
+    if missed.any():
+        from scipy.spatial import cKDTree
+        corner = np.empty(len(xy), dtype=np.int64)  # a triangle at every vertex
+        corner[triangles.ravel()] = np.repeat(np.arange(len(triangles)), 3)
+        start = corner[cKDTree(xy).query(points[missed])[1]]
+        found[missed] = _walk(xy, mesh.triangles, mesh.neighbors, points[missed], start)
+    weights = np.maximum(_barycentric(points, xy[triangles[found]]), 0)
+    return found, weights / weights.sum(axis=1, keepdims=True)
+
+
+def _to_sphere(reference, xy):
+    """Points of the unit disk (inside the image of the disk of a reference surface) on the unit sphere.
+
+    Every point goes to the point of the same triangle of the reference surface with the same barycentric coordinates,
+    and from there straight out onto the sphere.
+    """
+    found, weights = _locate(reference.xy, reference.triangles, xy)
+    p = np.einsum("ki,kij->kj", weights, reference.points[reference.origin[reference.triangles[found]]])
+    return p / np.linalg.norm(p, axis=1, keepdims=True)
+
+
+def sphere_part(lattice, *, radius=None, longitudes=None, spacing=None):
+    """Draw the surface of a lattice of genus g >= 1, cut along the meridians of its handles, on the unit sphere with
+    2g holes.
+
+    The net of the surface (from :func:`net`) and the reference surface with 2g holes (from :func:`reference_surface`)
+    are both disks with the same segments along their boundaries.  Both go onto the unit disk by :func:`floater`, with
+    every segment on the same arc of the unit circle, as long as its share of the boundary of the reference surface,
+    and every vertex at its share of the length of its segment.  The net is mapped with the angles and lengths of its
+    triangles in the hyperbolic plane, the reference surface with those of its triangles in space.  Both maps are one
+    to one (Floater's theorem), and so is the map from the net to the reference surface that goes through the unit
+    disk and back: every vertex inside the net goes to the point of the reference surface over the same point of the
+    unit disk, and on to the sphere.  The vertices along the boundary go exactly where their segment puts them: onto the
+    circles of the holes and onto the equator.  The reference surface gets a vertex wherever the net has one on the
+    boundary, so that the net lies inside the image of the reference surface in the unit disk.
+
+    Parameters
+    ----------
+    lattice : Net, or anything that :func:`net` takes
+        The net to draw, or a lattice (or mesh) to make it from, with the defaults of :func:`net`.
+    radius, longitudes, spacing : optional
+        Passed on to :func:`reference_surface`.
+
+    Returns
+    -------
+    SpherePart
+
+    Raises
+    ------
+    ValueError
+        As :func:`net` and :func:`reference_surface` do.
+
+    Examples
+    --------
+    >>> from hypertiling.pbc import HyperbolicPBCGraph
+    >>> part = sphere_part(HyperbolicPBCGraph(3, 8, "R2.1"))
+    >>> bool(np.allclose(np.linalg.norm(part.xyz, axis=1), 1)), sorted(set(part.hole.tolist()))
+    (True, [-1, 0, 1, 2, 3])
+    """
+    net_ = lattice if isinstance(lattice, Net) else net(lattice)
+    mesh, genus, loop = net_.mesh, net_.genus, net_.boundary
+    segment, frac = _net_fractions(net_)
+    reference = reference_surface(genus, radius=radius, longitudes=longitudes, spacing=spacing,
+                                  samples=(segment, frac))
+    alpha = reference.intervals[segment] + frac * np.diff(reference.intervals)[segment]
+    lengths = mesh.lengths[mesh.tri_edges]
+    xy = floater(net_.triangles, lengths, _corner_angles(mesh.curvature, lengths), loop,
+                 np.stack([np.cos(alpha), np.sin(alpha)], axis=1))
+    inside = np.ones(len(net_.origin), dtype=bool)
+    inside[loop] = False
+    xyz = np.empty((len(net_.origin), 3))
+    xyz[inside] = _to_sphere(reference, xy[inside])
+    xyz[loop] = _segment_points(reference, segment, frac)
+
+    is_hole, index, start, span = _segment_table(genus)
+    hole = np.full(len(net_.origin), -1, dtype=np.int64)
+    angle = np.full(len(net_.origin), np.nan)
+    on = is_hole[segment]
+    hole[loop[on]], angle[loop[on]] = index[segment[on]], (start[segment] + frac * span[segment])[on] % (2 * np.pi)
+    holes = np.flatnonzero(is_hole)  # the vertex at the end of a hole segment starts a path segment
+    last = loop[np.append(net_.segments, 0)[holes + 1]]
+    hole[last], angle[last] = index[holes], (start[holes] + span[holes]) % (2 * np.pi)
+    return SpherePart(net_, reference, xy, xyz, hole, angle)
