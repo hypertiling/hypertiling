@@ -47,6 +47,14 @@ neighbour list with the permutation action.
 * **Identical results.** All 15,824 maps of Conder's list (genus 2–301), each with faces and with
   vertices as sites, give 31,648 lattices. For all of them, the coset tables (after standard
   "lenlex" numbering) and the edge sets of GAP and our code agree exactly.
+* **The list is consistent.** `tools/check_conder_table.py` enumerates the full automorphism group
+  of all 15,824 maps from Conder's relators. Every order matches Conder's, every self-dual flag is
+  right, and no two entries (or an entry and the dual of another) are the same map, compared by
+  canonical coset tables (8 minutes on 7 cores, 2026-11-27). With the slow sweep in
+  `tests/test_pbc_graph.py` (sites, genus, multiplicity, valid tiling), every entry is internally
+  consistent. Completeness is a separate question: GAP's LINS reproduces Conder's maps exactly for
+  {3,7}, {3,8}, {3,9} and {4,5} up to genus 301 (2–3 minutes per type). A full check of all types would take days; see
+  `pbc_beyond_conder.md`.
 * **Where the GAP script loses information.** In 24,326 of those lattices, neighbouring sites share
   more than one edge, and 900 lattices have a single site whose edges are all loops. The 0/1 matrix
   is only correct for the simple ones; for example, all {9,3} lattices are simple.
