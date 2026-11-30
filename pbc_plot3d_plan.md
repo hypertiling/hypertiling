@@ -1,10 +1,12 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: milestones 0–6 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
-`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `sphere_part`,
-`embed` with `Tube` and `SurfaceEmbedding`; `plot_net` and `plot_pbc_graph_3d` in `src/hypertiling/graphics/pbc3d.py`;
-the script `examples/pbc_plot3d.py`; tests in `tests/test_pbc_surface.py` and `tests/test_pbc3d.py`). The rest
-(milestone 7) is plan. Scope: simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
+Status: milestones 0–7 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `default_rows`,
+`sphere_part`, `embed` with `Tube` and `SurfaceEmbedding`; `plot_net` and `plot_pbc_graph_3d` in
+`src/hypertiling/graphics/pbc3d.py`; the script `examples/pbc_plot3d.py`; tests in `tests/test_pbc_surface.py` and
+`tests/test_pbc3d.py`). Milestone 7 found that relaxation alone cannot make high-genus pictures even (§4.6), and that
+several rows of holes help some lattices and harm others (§4.5); see the "As built (milestone 7)" notes. Scope: simple
+lattices (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
 
 ## 1. What `hypertiling.pbc` already provides
 
@@ -177,6 +179,26 @@ differently:
   `test_sweep_nets_up_to_genus_10` keeps these four as known failures.
 * `plot_net` lives in `graphics/pbc3d.py` (as `pbc_integration_plan.md` asks), not in `pbc/plot3d.py`.
 
+As built (milestone 7):
+
+* **The chain keeps off the sites.** The meridians never pass a site, but the loops and the spine did: R3.1 had 5 of
+  its 56 sites on the chain, R4.2 8 of 30, R5.1 23 of 64, R7.1\* 30 of 72 (26 of them on the loops). A site on the
+  chain is a vertex of D's boundary, which §4.6 pins to the chain on the sphere, so these sites sat on the short arcs
+  between A_k and B_k and no relaxation could move them ("five sites at the mouth of one tube", §4.8). Now every path
+  of `_CutGraph` pays a toll of 0.5 (`_SITE_TOLL`) for every site it passes, on top of its length. That takes every
+  site off the chain of all the lattices above, for about 3% more length (R7.1\* loops 53.3 → 54.8); a toll of 3 gives
+  the same chains. `handles` and `chain` take `avoid_sites=True`.
+* Longer loops leave less room. R9.5 then finds only 7 of its 9 handles at every refinement, so `net` (via
+  `_handles_and_chain`) tries all refinements with the toll first and then all again without it: R9.5 gets its old
+  kind of net (15 sites on the chain, 42 s). R4.1 needs no relaxed chain any more; R5.1 (level 1, twist 2.69) is the
+  fast test of one now.
+* **Sweep** (`test_sweep_nets_up_to_genus_10`, all of milestone 7 at its defaults: one row, relax 16, flare 0.3): 78 of
+  the 80 simple lattices of genus ≤ 10 get a net, a sphere part and an embedding that pass `_net_problems`,
+  `_sphere_problems` and `_embedding_problems`. R10.13 and R10.16, too coarse until now even at refine 5, fit: the
+  handles found with loops that keep off the sites leave room for the last ones. R9.17 and R10.14 still do not
+  (`NETS_TOO_COARSE`). 22 minutes in one process (15 before: the relaxation, and R9.5 searching twice), peak about
+  715 MB (R10.1\*: net 57 s, relaxed sphere part 14 s, embedding 7 s).
+
 ### 4.5 Reference surface (depends only on g; cache it)
 
 * Unit sphere with 2g round holes of angular radius ρ on the equator, A_i next to B_i. The chain runs
@@ -212,6 +234,39 @@ As built (milestone 4):
 * Angles on a hole: counterclockwise from the east as seen from outside; path h leaves hole h at 0, path h − 1
   arrives at π.
 * Size: about 2.5k points for g = 1, 9k for g = 10 (0.6 s). Up to g = 10 the single row of holes works.
+
+As built (milestone 7):
+
+* **Holes anywhere.** `ReferenceSurface` now stores `centers`, `east`, `north` (per hole, east × north = centre) and
+  `paths` (the control points of every path) instead of the longitudes (`longitudes` is a property). The two holes of
+  a pair lie on a great circle running east through both and share its pole as north, so the twist-free gluing
+  A(θ) ↔ B(π − θ) of §4.6 holds for every pair. Every path leaves its hole straight away from the centre and enters the
+  next straight towards it, as the projection of a cubic Bézier curve with its inner control points a third of the
+  chord along these directions (`_path_controls`). Where the four control points lie in a plane through the centre, the
+  path is a great-circle arc and is followed exactly (slerp; the loops always, and every path on the equator, which so
+  gives the old points to rounding); otherwise it is measured along 4096 pieces (`_along`). `_clearance` measures the
+  distance to a path analytically for arcs and by a KD-tree on its samples otherwise, only near the path and up to 0.5
+  (a query of every point took 6 s for g = 10). `_layout_problem` rejects paths that bend more than 30° between 64
+  samples or whose Bézier curve comes within ½ of the centre (they swing round the sphere and the hull loses them), that
+  run within half a radius of another hole, or that come within a radius of another path.
+* **Rows.** `reference_surface(..., rows=n)`: the pairs are spaced evenly along a spiral that winds n times eastwards
+  around the sphere, from latitude (π/2)(1 − 1/n) down to its negative, with as much between B_k and A_(k+1) as between
+  the centres of A_k and B_k (at most 1, as on the equator). n = 1 is the old layout exactly. In several rows the holes
+  get a third of the half spacing as radius, not a half: the tubes stand out of the sphere in all directions (half
+  made R7.1\* a tangle of thick tubes). g = 10 in two rows has holes of radius 0.14 against 0.08 in one; 1.1 s.
+* **Why rows looked necessary.** Every point of these hyperbolic surfaces lies within about 1 of the cut (meridians and
+  chain): the largest distance R is 0.86 for R2.1, 0.95–1.2 for g = 3–10, and the median site is 0.1–0.35 away. At an
+  even scale λ = (area of the sphere / area of the surface)^½ = (g − 1)^−½, that is λR ≈ 49° at g = 2, 33° at g = 4 and
+  22° at g = 7–10, while one row on the equator leaves the poles 90° from the cut. The boundary of D is also 2–7 times
+  longer than that of D_ref at the scale λ (R4.2: λL = 63 against about 20). So one row forces tiles far from the cut
+  into long strips (§4.6).
+* **Measured, rows do not help in general.** The spread of tile areas, of edge lengths and the distances between
+  neighbouring sites (§4.6), one row against two: at g = 4–8, two rows helped R6.1 (tile spread 5.2 → 4.1) and R7.1\*
+  (5.6 → 3.4, neighbour distances at 5% 0.17 → 0.31) and harmed R4.6, R5.3 and R8.1 (20 → 50). Over all 37 lattices of
+  genus 9 and 10 that get a net, two rows did better in 17 (tile areas), 13 (edge lengths) and 20 (neighbour distances),
+  with median ratios 1.05, 1.11 and 1.09: a coin flip (R9.2: tile spread 11.6 → 5.9; three rows were worse than both).
+  The tubes of several rows also stand in front of the sphere from most views. So `default_rows(g)` is 1 up to g = 10
+  and 2 beyond (unchecked there); `rows` is an option of `reference_surface`, `sphere_part`, `embed` and the script.
 
 ### 4.6 Disk maps and composition
 
@@ -282,6 +337,32 @@ As built (milestone 4):
   twist of exactly 0. R4.1 is a fast test of a relaxed chain (level 1, a handle twisted by 2.47). Checked one
   lattice at a time on all 76: the 41 strict chains have no twist, and the 35 relaxed ones pass every check of
   `_net_problems`, `_sphere_problems` and `_embedding_problems`.
+
+As built (milestone 7):
+
+* **Measuring evenness.** The flat triangles between the mapped corners of D are no measure (§4.6 "flat triangles
+  fold"): for R4.2 they add up to 27.7, 2.2 times the area of the sphere. The true tile areas come from points spread
+  over D_ref's triangles, located in D's disk map (`_tile_areas` in the tests); lattice edges are measured through
+  `_to_sphere` at 8 points per step. Reported below: the ratio of the 95th to the 5th percentile of the tile areas (all
+  tiles of a regular lattice have the same intrinsic area), of the edge lengths, and the distance from every site to its
+  nearest neighbour (5th percentile over the median).
+* **Relaxation** (`sphere_part(..., relax=16)`, `_relax`): iteratively reweighted Floater maps. Floater's theorem holds
+  for any positive weights, so every step is a certified bijection; `floater(..., scale)` multiplies the weight of
+  every edge u → v by `scale[v]`. The area that a triangle of D covers on the sphere is its area in the disk times the
+  ratio (area in space / area in the disk) of the triangle of D_ref under its centroid. Around every vertex, the
+  triangles cover too much or too little against their intrinsic area (scaled to the sphere); the scale of the vertex
+  is multiplied by the square root of that ratio, so a crowded vertex pulls its neighbours less, and the map is made
+  again. Of the maps, the one with the narrowest spread of the ratios (5% to 95%) is kept; a fold by rounding stops the
+  steps ("flip check"). Area-based per-vertex scales (as in Yoshizawa et al. 2004) converged better than per-edge length
+  ratios, and an exponent of 1 better than ½. An approach on the sphere itself (moving D's vertices, flip-checked) was
+  not taken: D's flat triangles fold from the start (§4.6), and the composition through D_ref keeps the curves exact.
+* **Results** (tile spread, edge spread, nearest-neighbour 5%; plain → relaxed, chain off the sites): R2.1 5.9 → 1.4,
+  2.4 → 4.6, 0.67 → 0.81; R3.1\* 5.6 → 2.2, 7.9 → 5.9, 0.25 → 0.37; R4.2 14.5 → 4.5, 16.3 → 11.7, 0.24 → 0.31; R7.1\*
+  17.4 → 5.6, 37.5 → 25.3, 0.12 → 0.17; R5.1 16.1 → 4.9. More steps help little (R4.2 at 32: 3.2). The tiles move off
+  the crowded equator onto the empty caps. The edge lengths stay uneven: the boundary of D_ref is 2–7 times too short
+  (§4.5), so near the cut the tiles stay squeezed along it, and evening their areas stretches them across it; tiles far
+  from the cut become long strips over the poles. That is the limit of a sphere with the cut on its equator, not of the
+  relaxation. Cost: 16 sparse solves, R3.1\* 0.1 → 0.5 s, R10.1\* (88k vertices) 2 → 14 s, next to a net of 57 s.
 
 ### 4.7 Handles
 
@@ -359,6 +440,29 @@ As built (milestone 5):
   their handles by up to 3.12 (R10.3).
 * Not yet (milestone 7): a tube meets the sphere along a crease (a flare that leaves the sphere tangentially would hide
   it). The curves are lifted off the surface for rendering since milestone 6 (§4.8).
+
+As built (milestone 7):
+
+* **Flare** (`embed(..., flare=0.3)`, `_flare`). The tube narrows from the radius of its holes, sin ρ, to r = (1 −
+  flare) sin ρ along its arch. Between them, its profile (distance from the axis against height along the axis of the
+  hole) is the arc of the circle that touches the sphere at the rim from outside and the cylinder of radius r: radius
+  f = (sin ρ − r)/(1 − sin ρ), centre at the distance f along the sphere's normal at the rim, turning by π/2 − ρ. So the
+  surface leaves the sphere tangentially (C¹, no crease), and the fillet lies outside the sphere (two circles touching
+  from outside). The axis rises straight out of the hole along the flare and then follows the Hermite arch of §4.7 from
+  (1 + f) cos ρ · c_A; every flare gets max(2, rings // 4) rings, evenly in angle. The flare is part of the tube, a
+  surface of revolution around its straight axis, so the curves along the tube, the twist, the rims and the tiles stay
+  as they were. `flare=0` gives the old tubes.
+* `Tube` gains `radii`, `tangent` and `slope` per ring and `up` (the pole of its pair's great circle); `s` is now the
+  fraction of the length along the profiles of the flares and the arch (evenly spaced on each). `Tube.normals` are the
+  true normals, (across − slope · tangent)/(1 + slope²)^½, tilted on the flares and equal to the sphere's at the rims,
+  where the curves' normals (the bisector of §4.8) then coincide with both. `Tube.across` is the old unit vector
+  from the axis.
+* Tubes of different pairs are checked by their axes (`_tubes_problem`): a tube is the boundary of the points within
+  its radius of its axis, so two tubes miss each other where their axes keep further apart than the sum of their radii.
+  This replaces the longitude sectors, which only hold on the equator.
+* Tests (`_tube_problems`): the radius is that of the holes at both ends and least, evenly spaced, along the arch; the
+  normals are perpendicular to the steps around every ring exactly and to the chords between rings to O(h²); a flared
+  tube's normals at the rims are the sphere's.
 
 ### 4.8 Rendering
 
@@ -440,20 +544,48 @@ As built (milestone 6):
   part of the surface starts with the points of the reference surface and has its area. `test_sharp_tiles` checks that
   the pieces lie in their parent triangles and fill them, and that the area in the wrong tile falls with the splits.
 
+As built (milestone 7):
+
+* **Colour options.** `plot_pbc_graph_3d(emb, *, site_values=None, site_colors=None, edge_values=None, edge_colors=None,
+  tiles=True, meridians=False, backend="plotly", cmap=None, vmin=None, vmax=None, title=None, view=(35, -60), ax=None)`.
+  `edge_values` colour the edges on a scale with a colour bar of their own (beside that of the sites), for bond data;
+  `site_colors` and `edge_colors` take one matplotlib colour or one per site or edge, for categorical data (sublattices,
+  a colouring), and shade the tiles with the site colours; `vmin`, `vmax` fix the range of the scale for both, so
+  pictures can be compared (a range around 0 is made symmetric for the default diverging scale; with `cmap` it is used
+  as given). Values and colours of one kind exclude each other. All checks happen in `_style`, before drawing.
+* Edge values of one sign take `EDGE_SEQUENTIAL`, a green one-hue ramp (OKLCH steps of the categorical green, lightness
+  0.74 → 0.37, validated as an ordinal ramp: light end 2.2:1 against white). In the first picture the edges took the
+  sites' sequential blue and vanished on blue tiles; green is in neither site scale, and its light end keeps thin lines
+  with small values visible. Edge values of both signs take `DIVERGING`, as sites do.
+* plotly takes no list of colours for lines or cells, so categorical colours go in as an index on a stepped colour scale
+  (`_categories`, as the tile shades already did; int16). Edge values are a colour array along the joined line; the
+  hover text then shows the value. matplotlib colours every visible piece of an edge by its edge.
+* Script: `--edge-energy` (with `--eigenvector K`) colours every edge by (v_c − v_d)², its share of the eigenvalue
+  (they add up to it); `--colouring` colours the sites by a greedy proper colouring; `--rows`, `--relax` and `--flare`
+  pass on to `embed`.
+* Titles name the lattice and the map as hypertiling does (`describe` in the script): "{7,3} lattice R3.1\*: 24 sites
+  (7-gons, 3 at every vertex) on a surface of genus 3", then 'HyperbolicPBCGraph(7, 3, "R3.1\*"): the dual of the
+  regular map R3.1 {3,7} in Conder's census' (Conder lists every map once, with p ≤ q; a listed map reads "the regular
+  map R2.1 {3,8} in Conder's census", self-dual ones say so), then what the colours show. The net gets the same lines.
+  `plot_pbc_graph_3d` takes titles of several lines (`"\n"`); plotly sets the lines after the first smaller and makes
+  room for them. The script prints `repr(g)`.
+
 ## 5. Code layout and API
 
 * `src/hypertiling/pbc/surface.py` (numpy/scipy, plus matplotlib's triangle finder): `flag_mesh`, `refine`,
-  `tree_cotree`, `meridians`, `cut`, `chain`, `reference_surface(g)`, `floater`, `sphere_part`, and the entry
-  point `embed(lattice, *, refine=2, seed=0, ...) -> SurfaceEmbedding` (all done; no `genus` argument, the genus is
-  the lattice's). `embed` also accepts a `HyperbolicPBCGraph`, a mesh, a net or a sphere part.
+  `tree_cotree`, `meridians`, `cut`, `chain`, `reference_surface(g, *, radius, longitudes, rows, spacing, samples)`,
+  `default_rows`, `floater(..., scale=None)`, `sphere_part(..., rows, relax=16)`, and the entry point
+  `embed(lattice, *, refine=2, seed=0, rows=None, relax=16, flare=0.3, ...) -> SurfaceEmbedding` (all done; no `genus`
+  argument, the genus is the lattice's). `embed` also accepts a `HyperbolicPBCGraph`, a mesh, a net or a sphere part.
 * `SurfaceEmbedding` (NamedTuple), as built: `part` (the sphere part; `part.net` the net with its disk coordinates and
   boundary labels), `tubes`, `sites (n,3)`, `edges (E,2)` with `curves` (one xyz array per lattice edge, numbered as
   in `lattice.sides`) and `normals` (the outward normal at every point of every curve, milestone 6), the surface as
   `vertices`, `triangles` and `site` (the tile of every triangle; split along the edges of the tiles by `tile_splits`),
   `meridians` (for overlays), and `genus`.
 * `src/hypertiling/graphics/pbc3d.py` (moved there from `pbc/plot3d.py`, see `pbc_integration_plan.md`):
-  `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, backend="plotly", cmap=None, title=None,
-  view=(35, -60), ax=None)` and `plot_net(net)` (done, see §4.8).
+  `plot_pbc_graph_3d(emb, *, site_values, site_colors, edge_values, edge_colors, tiles=True, meridians=False,
+  backend="plotly", cmap=None, vmin=None, vmax=None, title=None, view=(35, -60), ax=None)` and `plot_net(net)` (done,
+  see §4.8).
 * `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`
   (done).
 * `pyproject.toml`: the optional extra `plot3d = ["plotly"]` (done). plotly is imported lazily, with an `ImportError`
@@ -475,6 +607,11 @@ As built (milestone 6):
   of its p edge curves by angle in the tangent plane must reproduce `nbrs[c]`, up to one global reversal.
   Also, edge curves are pairwise disjoint except at shared sites (sampled minimum distances).
 * Determinism: the same seed gives the same coordinates.
+* Milestone 7: no chain passes a site; `floater`'s scale (equal scales change nothing, a small one grows its
+  triangles, random ones fold nothing); relaxation evens the tile areas (R2.1, R3.1\*, R4.2, measured independently) and
+  `relax=0` is the plain map; reference surfaces in 2 and 3 rows (frames, paths against an independent Bézier, sides),
+  `default_rows`, and the layouts rejected; embeddings in rows; flares of 0, 0.3, 0.6 and the bad values; the colour
+  options of both backends and their errors; the script's new options.
 
 ## 7. Milestones
 
@@ -488,13 +625,18 @@ As built (milestone 6):
 5. Handles and the curves on them; the end-to-end rotation-system test. Done, see "As built" in §4.7.
 6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2). Done, see "As built" in §4.8.
 7. Polish: flip-checked tangential relaxation for even site spacing, several rows of holes for g > 8,
-   colour options, a flare where a tube meets the sphere (§4.7).
+   colour options, a flare where a tube meets the sphere (§4.7). Done, see "As built (milestone 7)" in §4.4–4.8: the
+   chain keeps off the sites, reweighted Floater maps even out the tile areas, rows are an option (no default up to
+   g = 10, measured), tubes flare, and sites and edges take values or colours.
 
 ## 8. Risks and fallbacks
 
 * **Uneven spacing** (Tutte/Floater crowding): use mean-value weights from intrinsic lengths, tune the
   boundary intervals, then relax in milestone 7. This affects looks, not correctness. Measured in milestone 4 (§4.6):
-  strong for g ≥ 3, barely touched by the intervals, and the flat triangles of D fold where it is strongest.
+  strong for g ≥ 3, barely touched by the intervals, and the flat triangles of D fold where it is strongest. Milestone
+  7: relaxation evens the tile areas 3–4 fold, not the edge lengths; the rest is the cut on the equator (§4.5). A
+  layout that follows the surface (holes and chain where the hyperbolic cut graph puts them, as van Wijk does by hand)
+  would be the next step.
 * **Cut search fails on a coarse mesh:** refine and retry (bounded number of times), then fail with a
   clear message. Built into `net`; see §4.4 "As built" for which lattices still fail and how slow refine 4 is.
 * **Handle twist:** short meridians and the least-twist lift keep it small. An edge may still wind once
@@ -515,4 +657,6 @@ data (wave functions, spins).
 * L. Schewe, *Nonrealizable minimal vertex triangulations of surfaces*, Discrete Comput. Geom. 43 (2010) 289–302.
 * D. Eppstein, *Dynamic generators of topologically embedded graphs*, SODA 2003 (tree–cotree decomposition).
 * M. S. Floater, *Parametrization and smooth approximation of surface triangulations*, CAGD 14 (1997).
+* S. Yoshizawa, A. Belyaev, H.-P. Seidel, *A fast and simple stretch-minimizing mesh parameterization*, Shape Modeling
+  International 2004 (iteratively reweighted convex-combination maps).
 * F. Lazarus, M. Pocchiola, G. Vegter, A. Verroust, *Computing a canonical polygonal schema of an orientable triangulated surface*, SoCG 2001.

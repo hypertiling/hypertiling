@@ -27,15 +27,16 @@ of paths made of the loops and of a path that runs from handle to handle, and :f
 edges.  :func:`net` puts it together: it cuts the surface along the meridians and the chain into a disk and maps that
 onto the unit disk with :func:`floater`, a net of the surface (drawn by :func:`hypertiling.graphics.pbc3d.plot_net`).
 
-:func:`reference_surface` makes the sphere with 2g round holes on its equator that the surface is drawn on, cut open
-along a chain on the equator into a disk with the same segments along its boundary as a net.  :func:`sphere_part` maps
-both disks onto the unit disk with the same arcs for the same segments and composes the two maps: it draws the surface
-cut along its meridians on the sphere, with the copies of every meridian on the circles of two holes.
+:func:`reference_surface` makes the sphere with 2g round holes that the surface is drawn on, on its equator or along a
+spiral in several rows, cut open along a chain through them into a disk with the same segments along its boundary as a
+net.  :func:`sphere_part` maps both disks onto the unit disk with the same arcs for the same segments and composes the
+two maps: it draws the surface cut along its meridians on the sphere, with the copies of every meridian on the circles
+of two holes.  It changes the weights of the map of the net until the tiles cover the sphere about evenly.
 
-:func:`embed` glues the meridians back in as tubes that arch out of the sphere from one hole of a pair to the other
-(:class:`Tube`), and draws the lattice on the whole surface in space, a sphere with g handles: a
-:class:`SurfaceEmbedding` with the sites, every edge as a curve that keeps the rotation system, a triangle mesh of the
-surface with the tile of every triangle, and the meridians.
+:func:`embed` glues the meridians back in as tubes that arch out of the sphere from one hole of a pair to the other and
+flare into it at both ends (:class:`Tube`), and draws the lattice on the whole surface in space, a sphere with g
+handles: a :class:`SurfaceEmbedding` with the sites, every edge as a curve that keeps the rotation system, a triangle
+mesh of the surface with the tile of every triangle, and the meridians.
 """
 
 import operator
@@ -1046,10 +1047,11 @@ class _CutGraph:
 
     The paths run through the edges that are not cut, from a start to an end, and through usable vertices in between:
     a path leaves its start for a usable vertex and enters its end from one, so it never passes through a start or an
-    end.  The callers keep the vertices on the boundary out of the usable ones.
+    end.  The callers keep the vertices on the boundary out of the usable ones.  With avoid_sites, a path pays
+    _SITE_TOLL for every site it passes, so it goes around a site wherever that is not much longer.
     """
 
-    def __init__(self, mesh, rotation, is_cut):
+    def __init__(self, mesh, rotation, is_cut, avoid_sites=True):
         self.mesh = mesh
         self.rotation = rotation
         self.cut = _cut(mesh, rotation, is_cut)
@@ -1065,6 +1067,7 @@ class _CutGraph:
         self.on_boundary = np.zeros(self.n, dtype=bool)
         for loop in self.cut.boundary:
             self.on_boundary[self.corner[loop]] = True
+        self.toll = np.where(avoid_sites & (mesh.kind[self.origin] == SITE), _SITE_TOLL, 0.0)
         keys = np.sort(mesh.edges, axis=1) @ np.array([len(mesh.kind), 1])
         self._by_key = np.argsort(keys)
         self._keys = keys[self._by_key]
@@ -1090,7 +1093,7 @@ class _CutGraph:
         in_v, in_u = usable[u] & ends[v], usable[v] & ends[u]
         rows = np.concatenate([u[both], v[both], u[out_u], v[out_v], u[in_v], v[in_u]])
         cols = np.concatenate([v[both], u[both], v[out_u], u[out_v], v[in_v], u[in_u]])
-        weights = np.concatenate([w[both], w[both], w[out_u], w[out_v], w[in_v], w[in_u]])
+        weights = np.concatenate([w[both], w[both], w[out_u], w[out_v], w[in_v], w[in_u]]) + self.toll[cols]
         if costly is not None:
             weights = weights + _PENALTY * costly[cols]
         graph_s = csr_matrix((weights, (rows, cols)), shape=(self.n, self.n))
@@ -1135,6 +1138,7 @@ class Handle(NamedTuple):
 
 
 _PENALTY = 1e4  # what a path pays for every vertex next to another cut, when it cannot keep off them all
+_SITE_TOLL = 0.5  # what a path of the chain pays for passing through a site, on top of its length (see chain)
 _BASES = 12  # how many vertices of a meridian handles tries as the crossing of its loop
 
 
@@ -1163,7 +1167,7 @@ def _free_rank(mesh, homology, free):
     return gf2_rank(np.unique(cycles, axis=0)) if len(cycles) else 0
 
 
-def _loop_candidates(mesh, rotation, homology, curves, loops):
+def _loop_candidates(mesh, rotation, homology, curves, loops, avoid_sites):
     """Loops across the last of some meridians, shortest first, that keep away from the other meridians and the loops.
 
     The loops run in the mesh cut along the meridians, from the left copy of a vertex of the last one to its right
@@ -1174,7 +1178,7 @@ def _loop_candidates(mesh, rotation, homology, curves, loops):
     is_cut = np.zeros(len(mesh.edges), dtype=bool)
     for curve in curves:
         is_cut[curve.edges] = True
-    graph_s = _CutGraph(mesh, rotation, is_cut)
+    graph_s = _CutGraph(mesh, rotation, is_cut, avoid_sites)
     last = curves[-1]
     left, right = _copies(mesh, rotation, graph_s.corner, last)
     taken = np.zeros(graph_s.n, dtype=bool)
@@ -1201,7 +1205,7 @@ def _loop_candidates(mesh, rotation, homology, curves, loops):
     return found
 
 
-def handles(mesh, homology=None, *, roots=8, seed=0):
+def handles(mesh, homology=None, *, roots=8, seed=0, avoid_sites=True):
     """g handles of a mesh of genus g: disjoint meridians, each with a loop across it that misses the others.
 
     The meridians are the curves of :func:`meridians`, but every one comes with a loop that crosses it once and keeps
@@ -1226,6 +1230,8 @@ def handles(mesh, homology=None, *, roots=8, seed=0):
         How many shortest-path trees to search in the largest free piece for every meridian.
     seed : int, default 0
         Seeds the choice of the first roots.  The same seed gives the same handles.
+    avoid_sites : bool, default True
+        Let the loops go around the sites, where that is not much longer (as :func:`chain` does).
 
     Returns
     -------
@@ -1261,7 +1267,7 @@ def handles(mesh, homology=None, *, roots=8, seed=0):
             on[vertices] = True
             beside = free & ~_near(ends, on)
             curves = [h.meridian for h in found] + [meridian]
-            for loop in _loop_candidates(mesh, rotation, homology, curves, [h.loop for h in found]):
+            for loop in _loop_candidates(mesh, rotation, homology, curves, [h.loop for h in found], avoid_sites):
                 on = np.zeros(n_vertices, dtype=bool)
                 on[loop.vertices] = True
                 rest = beside & ~_near(ends, on)
@@ -1331,7 +1337,7 @@ class Chain(NamedTuple):
 _WINDOW = (1 / 3, 2 / 3)  # where the chain crosses a meridian, as a fraction of its length from where the loop does
 
 
-def chain(mesh, handles):
+def chain(mesh, handles, *, avoid_sites=True):
     """The chain of paths through the holes left by cutting a mesh along the meridians of its handles.
 
     The loops of the handles are the paths from A_k to B_k.  The paths between the handles are found greedily: from
@@ -1344,12 +1350,19 @@ def chain(mesh, handles):
     leave it elsewhere than at the twin of their arrival, then they may also pass next to the other cuts, at a price
     per vertex.  The disk stays a disk either way; the relaxed chain only makes the handles twist more in 3D.
 
+    The paths go around the sites, where that is not much longer: they pay a toll of 0.5 for every site they pass.  A
+    site on the chain lies on the boundary of the net, which :func:`sphere_part` pins to the chain on the sphere; most
+    sites of a hyperbolic lattice are near the chain, and without the toll many lie on it (R7.1*: 30 of 72).  The
+    meridians keep off the sites anyway.
+
     Parameters
     ----------
     mesh : SurfaceMesh
         A closed, simplicial mesh of genus g >= 1.
     handles : list of Handle
         The g handles of the mesh, from :func:`handles`.
+    avoid_sites : bool, default True
+        Let the paths go around the sites, as above.
 
     Returns
     -------
@@ -1370,7 +1383,7 @@ def chain(mesh, handles):
     is_cut = np.zeros(len(mesh.edges), dtype=bool)
     for h in handles:
         is_cut[h.meridian.edges] = True
-    graph_s = _CutGraph(mesh, rotation, is_cut)
+    graph_s = _CutGraph(mesh, rotation, is_cut, avoid_sites)
     n = graph_s.n
     hole = np.full(n, -1, dtype=np.int64)  # 2 k + side for the copies of the meridian of handle k
     twin = np.full(n, -1, dtype=np.int64)  # the other copy of the same vertex
@@ -1497,7 +1510,7 @@ def _corner_angles(curvature, side):
     return np.arccos(np.clip(cos, -1.0, 1.0))
 
 
-def floater(triangles, lengths, angles, boundary, positions):
+def floater(triangles, lengths, angles, boundary, positions, scale=None):
     """Floater's mean-value map of a triangulated disk into the plane, with its boundary fixed on a convex polygon.
 
     Every vertex inside goes to a weighted mean of its neighbours, with the mean-value weights of Floater (2003): the
@@ -1506,6 +1519,9 @@ def floater(triangles, lengths, angles, boundary, positions):
     whenever the boundary goes in order onto a strictly convex polygon, such as distinct points on a circle in
     counterclockwise order.  The map is computed with a sparse LU decomposition, and every triangle must come out with
     a positive area.
+
+    The theorem holds for any positive weights.  ``scale`` multiplies the weight of every edge from u to v by
+    ``scale[v]``: a vertex with a small scale pulls its neighbours less, and the triangles around it grow.
 
     Parameters
     ----------
@@ -1519,6 +1535,8 @@ def floater(triangles, lengths, angles, boundary, positions):
         The vertices around the boundary, in order with the disk on their left.
     positions : array_like of float, shape (B, 2)
         Where they go: the corners of a convex polygon, counterclockwise.
+    scale : array_like of float, shape (M,), optional
+        A positive factor for every vertex, for the weights of the edges that lead to it.
 
     Returns
     -------
@@ -1546,6 +1564,8 @@ def floater(triangles, lengths, angles, boundary, positions):
     rows = np.concatenate([triangles.ravel(), triangles.ravel()])
     cols = np.concatenate([np.roll(triangles, -1, axis=1).ravel(), np.roll(triangles, 1, axis=1).ravel()])
     values = np.concatenate([(half / lengths).ravel(), (half / np.roll(lengths, 1, axis=1)).ravel()])
+    if scale is not None:
+        values = values * np.asarray(scale, dtype=float)[cols]
     weights = csr_matrix((values, (rows, cols)), shape=(n_vertices, n_vertices))  # adds up the two triangles
     inner = np.ones(n_vertices, dtype=bool)
     inner[boundary] = False
@@ -1694,12 +1714,31 @@ def _disk(mesh, rotation, handles_, chain_):
     return disk, corner[loop], (starts - starts[0]) % len(loop), mesh.lengths[mesh.tri_edges.ravel()[loop]]
 
 
+def _handles_and_chain(mesh, max_refine, roots, seed):
+    """The handles and the chain of a mesh, or of a refinement of it (up to max_refine times) where they do not fit:
+    the mesh they are on, the handles, the chain.  They keep off the sites if that fits at some refinement, else they
+    may pass them (as before the chain kept off the sites: R9.5 needs that).  Raises MeshTooCoarseError if neither
+    fits."""
+    meshes = [mesh]
+    for avoid_sites in (True, False):
+        for level in range(max_refine + 1):
+            if level == len(meshes):
+                meshes.append(_refine_once(meshes[-1]))
+            try:
+                found = handles(meshes[level], roots=roots, seed=seed, avoid_sites=avoid_sites)
+                return meshes[level], found, chain(meshes[level], found, avoid_sites=avoid_sites)
+            except MeshTooCoarseError as error:
+                failure = error
+    raise failure
+
+
 def net(lattice, *, refine=2, max_refine=2, roots=8, seed=0):
     """Cut the surface of a lattice of genus g >= 1 open into a disk and map it onto the unit disk.
 
     The surface is cut along the meridians of g handles (:func:`handles`) and along a chain of 2g - 1 paths
     (:func:`chain`) into a disk, a net of the surface.  If the mesh is too coarse for them, it is refined, up to
-    max_refine times.
+    max_refine times.  The loops and the chain keep off the sites; where they do not fit that way at any refinement,
+    they may pass the sites.
 
     Parameters
     ----------
@@ -1741,15 +1780,7 @@ def net(lattice, *, refine=2, max_refine=2, roots=8, seed=0):
             mesh = _refine_once(mesh)
     if mesh.genus < 1:
         raise ValueError("[hypertiling] Error: net needs a surface of genus >= 1; this one is a sphere.")
-    for extra in range(max_refine + 1):
-        try:
-            found = handles(mesh, roots=roots, seed=seed)
-            paths = chain(mesh, found)
-            break
-        except MeshTooCoarseError:
-            if extra == max_refine:
-                raise
-            mesh = _refine_once(mesh)
+    mesh, found, paths = _handles_and_chain(mesh, max_refine, roots, seed)
     rotation = _rotation(mesh)
     disk, boundary, segments, side = _disk(mesh, rotation, found, paths)
 
@@ -1766,27 +1797,38 @@ def net(lattice, *, refine=2, max_refine=2, roots=8, seed=0):
 
 
 class ReferenceSurface(NamedTuple):
-    """The unit sphere with 2g round holes on its equator, cut open into a disk, made by :func:`reference_surface`.
+    """The unit sphere with 2g round holes, cut open into a disk, made by :func:`reference_surface`.
 
     This is the sphere part of the surface that :func:`sphere_part` draws a net on.  The holes are numbered along the
-    chain of a :class:`Net`, A_1 = 0, B_1 = 1, ..., A_g = 2g - 2, B_g = 2g - 1, with their centres eastwards along the
-    equator and A_k next to B_k.  The chain runs along the equator: path j from the east end of hole j to the west end
-    of hole j + 1.  Cut open along it, the sphere with holes is a disk whose boundary consists of the segments of
-    :func:`segment_labels`, in the same order around the disk as those of a net.  Seen from outside, the disk lies on
-    the left of its boundary, so the left side of a path is its northern side, and the boundary goes around every hole
-    clockwise.
+    chain of a :class:`Net`, A_1 = 0, B_1 = 1, ..., A_g = 2g - 2, B_g = 2g - 1, with A_k next to B_k: on the equator,
+    eastwards (one row), or along a spiral that winds eastwards around the sphere from north to south (several rows).
+    The chain runs through them: path j from the east end of hole j to the west end of hole j + 1.  Cut open along it,
+    the sphere with holes is a disk whose boundary consists of the segments of :func:`segment_labels`, in the same order
+    around the disk as those of a net.  Seen from outside, the disk lies on the left of its boundary, so the left side
+    of a path is its northern side, and the boundary goes around every hole clockwise.
 
-    A point on the circle of hole h is given by its angle on the circle, counterclockwise as seen from outside: 0 at
-    the east end, where path h leaves, pi / 2 at the north end and pi at the west end, where path h - 1 arrives.
+    Every hole has its own east and north, tangent to the sphere at its centre.  The two holes of a pair lie on a great
+    circle, which runs eastwards through both, and share its pole as their north; on the equator, east and north are the
+    usual ones.  A point on the circle of hole h is given by its angle on the circle, counterclockwise as seen from
+    outside: 0 at the east end, where path h leaves, pi / 2 at the north end and pi at the west end, where path h - 1
+    arrives.  So the loop of a pair, from A_k to B_k, runs along their great circle, and a tube arching out of the
+    sphere in its plane glues A_k to B_k without a twist (see :class:`Tube`).
 
     Attributes
     ----------
     genus : int
         The number g of pairs of holes.
-    longitudes : ndarray of float64, shape (2g,)
-        The longitudes of the centres of the holes, increasing.
+    centers : ndarray of float64, shape (2g, 3)
+        The centres of the holes on the unit sphere.
+    east, north : ndarray of float64, shape (2g, 3)
+        The directions east and north at the centre of every hole, unit vectors with ``east x north = center``.
     radius : float
         The angular radius of the holes.
+    paths : ndarray of float64, shape (2g - 1, 4, 3)
+        The control points of every path of the chain, a cubic Bezier curve in space whose projection onto the sphere is
+        the path (see :func:`_along`).  It leaves the circle of one hole straight away from its centre and enters that
+        of the next straight towards its centre.  Where the four lie in a plane through the origin, the path is an arc
+        of a great circle: the loops always, and on the equator every path.
     intervals : ndarray of float64, shape (8g - 3,)
         Segment s goes onto the arc of the unit circle from angle ``intervals[s]`` to ``intervals[s + 1]``, which is as
         long as its share of the boundary; ``intervals[0]`` is 0 and ``intervals[-1]`` is 2 pi.
@@ -1807,8 +1849,11 @@ class ReferenceSurface(NamedTuple):
     """
 
     genus: int
-    longitudes: np.ndarray
+    centers: np.ndarray
+    east: np.ndarray
+    north: np.ndarray
     radius: float
+    paths: np.ndarray
     intervals: np.ndarray
     points: np.ndarray
     triangles: np.ndarray
@@ -1818,9 +1863,9 @@ class ReferenceSurface(NamedTuple):
     xy: np.ndarray
 
     @property
-    def centers(self):
-        """The centres of the holes on the unit sphere, shape (2g, 3)."""
-        return np.stack([np.cos(self.longitudes), np.sin(self.longitudes), np.zeros(len(self.longitudes))], axis=1)
+    def longitudes(self):
+        """The longitudes of the centres of the holes, shape (2g,)."""
+        return np.arctan2(self.centers[:, 1], self.centers[:, 0])
 
     @property
     def labels(self):
@@ -1874,19 +1919,93 @@ def _segment_table(genus):
     return is_hole, index, start, span
 
 
-def _hole_points(longitudes, radius, holes, angles):
-    """The points at some angles on the circles of some holes (angle 0 at the east end, pi / 2 at the north end)."""
-    lon = longitudes[holes]
-    across = np.sin(radius) * np.cos(angles)  # eastwards from the centre of the hole
-    return np.stack([np.cos(radius) * np.cos(lon) - across * np.sin(lon),
-                     np.cos(radius) * np.sin(lon) + across * np.cos(lon),
-                     np.sin(radius) * np.sin(angles)], axis=-1)
+def _hole_points(reference, holes, angles):
+    """The points at some angles on the circles of some holes (angle 0 at the east end, pi / 2 at the north end).
+
+    reference is a ReferenceSurface, or anything with its centers, east, north and radius.
+    """
+    angles = np.asarray(angles, dtype=float)[..., None]
+    rho = reference.radius
+    return np.cos(rho) * reference.centers[holes] + np.sin(rho) * (
+        np.cos(angles) * reference.east[holes] + np.sin(angles) * reference.north[holes])
 
 
-def _path_points(longitudes, radius, paths, t):
-    """The points at the fractions t of some paths of the chain along the equator (0 where the path leaves its hole)."""
-    lon = longitudes[paths] + radius + t * (longitudes[paths + 1] - longitudes[paths] - 2 * radius)
-    return np.stack([np.cos(lon), np.sin(lon), np.zeros_like(lon)], axis=-1)
+_TABLE = 4096  # how many pieces of a path that is no arc of a great circle give its length and its distances
+
+
+def _bezier(controls, u):
+    """The points of the cubic Bezier curve with the given control points (4, 3) at the parameters u, on the sphere."""
+    u = np.asarray(u, dtype=float)[:, None]
+    v = 1 - u
+    point = v ** 3 * controls[0] + 3 * v * v * u * controls[1] + 3 * v * u * u * controls[2] + u ** 3 * controls[3]
+    return point / np.linalg.norm(point, axis=1, keepdims=True)
+
+
+def _great_circle(controls):
+    """The pole of the great circle and the angle from the first to the last control point, if the control points of a
+    path lie in a plane through the centre of the sphere (the path is an arc of a great circle); else None."""
+    start, stop = controls[0], controls[3]
+    pole = np.cross(start, stop)
+    pole /= np.linalg.norm(pole)
+    if np.abs(controls @ pole).max() > 1e-12:
+        return None
+    return pole, 2 * np.arcsin(min(np.linalg.norm(stop - start) / 2, 1.0))
+
+
+def _along(controls, t):
+    """The points at the fractions t of the length of a path (see ReferenceSurface.paths), from its start.
+
+    The path is the cubic Bezier curve of its control points, projected onto the sphere.  An arc of a great circle is
+    followed exactly (by spherical interpolation); any other path is measured along _TABLE pieces.
+    """
+    t = np.asarray(t, dtype=float)
+    arc = _great_circle(controls)
+    if arc is not None:
+        omega = arc[1]
+        return (np.sin((1 - t) * omega)[:, None] * controls[0] + np.sin(t * omega)[:, None] * controls[3]) / np.sin(
+            omega)
+    u = np.linspace(0, 1, _TABLE + 1)
+    run = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(_bezier(controls, u), axis=0), axis=1))])
+    return _bezier(controls, np.interp(t * run[-1], run, u))
+
+
+def _path_length(controls):
+    """The length of a path on the unit sphere."""
+    arc = _great_circle(controls)
+    if arc is not None:
+        return float(arc[1])
+    return float(np.linalg.norm(np.diff(_bezier(controls, np.linspace(0, 1, _TABLE + 1)), axis=0), axis=1).sum())
+
+
+def _path_distances(controls, points):
+    """The angular distances of points on the unit sphere to a path, for the points whose nearest point on the path
+    lies between its ends; inf for the others (nearer to an end, which lies on the circle of a hole).  Distances beyond
+    0.5 may come out as inf too: reference_surface needs them up to about 0.25."""
+    arc = _great_circle(controls)
+    if arc is not None:
+        (pole, omega), start = arc, controls[0]
+        side = points @ pole
+        turn = np.arctan2(points @ np.cross(pole, start), points @ start)
+        return np.where((turn >= 0) & (turn <= omega), np.arcsin(np.clip(np.abs(side), 0, 1)), np.inf)
+    from scipy.spatial import cKDTree
+    dense = _bezier(controls, np.linspace(0, 1, _TABLE + 1))
+    middle = dense.mean(axis=0)
+    middle /= np.linalg.norm(middle)
+    reach = np.arccos(np.clip(dense @ middle, -1, 1)).max() + 0.5
+    near = np.flatnonzero(points @ middle > np.cos(min(reach, np.pi)))  # the others are further than 0.5 away
+    chord, nearest = cKDTree(dense).query(points[near], distance_upper_bound=2 * np.sin(0.25))
+    distance = np.full(len(points), np.inf)
+    distance[near] = np.where((nearest > 0) & (nearest < _TABLE), 2 * np.arcsin(np.minimum(chord / 2, 1)), np.inf)
+    return distance
+
+
+def _path_points(reference, paths, t):
+    """The points at the fractions t of some paths of the chain (0 where the path leaves its hole)."""
+    paths, t = np.asarray(paths), np.asarray(t, dtype=float)
+    points = np.empty((len(paths), 3))
+    for j in np.unique(paths):
+        points[paths == j] = _along(reference.paths[j], t[paths == j])
+    return points
 
 
 def _segment_points(reference, segment, frac):
@@ -1895,8 +2014,8 @@ def _segment_points(reference, segment, frac):
     param = start[segment] + frac * span[segment]
     hole = is_hole[segment]
     points = np.empty((len(segment), 3))
-    points[hole] = _hole_points(reference.longitudes, reference.radius, index[segment[hole]], param[hole])
-    points[~hole] = _path_points(reference.longitudes, reference.radius, index[segment[~hole]], param[~hole])
+    points[hole] = _hole_points(reference, index[segment[hole]], param[hole])
+    points[~hole] = _path_points(reference, index[segment[~hole]], param[~hole])
     return points
 
 
@@ -1930,37 +2049,155 @@ def _fibonacci(count):
     return np.stack([r * np.cos(turn), r * np.sin(turn), z], axis=1)
 
 
-def _clearance(points, longitudes, radius, hole_margin, path_margin):
+def _clearance(points, layout, hole_margin, path_margin):
     """How far points on the unit sphere are from the holes and the paths of a reference surface.
 
     Returns the angular distance of every point to the nearest hole or path, and its slack: the least of its distances
-    to every hole and path, less the margin that this hole or path keeps clear around it.
+    to every hole and path, less the margin that this hole or path keeps clear around it.  A path counts only where the
+    nearest point on it lies between its ends.
     """
-    centers = np.stack([np.cos(longitudes), np.sin(longitudes), np.zeros(len(longitudes))], axis=1)
-    to_holes = np.arccos(np.clip(points @ centers.T, -1, 1)) - radius
+    to_holes = np.arccos(np.clip(points @ layout.centers.T, -1, 1)) - layout.radius
     distance, slack = to_holes.min(axis=1), (to_holes - hole_margin).min(axis=1)
-    lon = np.arctan2(points[:, 1], points[:, 0])
-    lat = np.abs(np.arcsin(np.clip(points[:, 2], -1, 1)))
-    for a, b, margin in zip(longitudes[:-1] + radius, longitudes[1:] - radius, path_margin):
-        along = (lon - a) % (2 * np.pi) <= b - a
-        distance = np.where(along, np.minimum(distance, lat), distance)
-        slack = np.where(along, np.minimum(slack, lat - margin), slack)
+    for controls, margin in zip(layout.paths, path_margin):
+        to_path = _path_distances(controls, points)
+        distance, slack = np.minimum(distance, to_path), np.minimum(slack, to_path - margin)
     return distance, slack
+
+
+class _Layout(NamedTuple):
+    """Where the holes and the chain of a reference surface lie, see ReferenceSurface."""
+
+    centers: np.ndarray
+    east: np.ndarray
+    north: np.ndarray
+    radius: float
+    paths: np.ndarray
+
+
+def _path_controls(centers, east, radius):
+    """The control points of the paths of the chain, from the east end of every hole to the west end of the next one,
+    leaving and entering the circles straight away from and towards their centres."""
+    cos, sin = np.cos(radius), np.sin(radius)
+    start, stop = cos * centers[:-1] + sin * east[:-1], cos * centers[1:] - sin * east[1:]
+    out, into = cos * east[:-1] - sin * centers[:-1], cos * east[1:] + sin * centers[1:]
+    reach = np.linalg.norm(stop - start, axis=1, keepdims=True) / 3
+    return np.stack([start, start + reach * out, stop - reach * into, stop], axis=1)
+
+
+def default_rows(genus):
+    """How many rows of holes :func:`reference_surface` uses for a genus by default: 1 up to genus 10, 2 beyond.
+
+    Every part of a hyperbolic surface is near its cut (its meridians and the chain), within about 1 for those of
+    :func:`net`.  Drawn on the sphere at an even scale, that is about 50 degrees at genus 2, 35 at genus 4 and 23 at
+    genus 7 to 10, while one row of holes on the equator leaves the poles 90 degrees away.  Several rows spread the
+    holes and the chain over the sphere, and the holes get larger.  But measured on the simple lattices of genus 4 to 10
+    (the spread of the areas of the tiles and of the lengths of the edges, the distances between neighbouring sites),
+    two rows help about as many lattices as they harm (R9.2: the spread of the areas from 5% to 95% halves; R8.1: it
+    more than doubles), and their tubes stand in front of the sphere from many sides.  So one row stays the default
+    as far as the lattices were checked.
+    """
+    return 1 if genus <= 10 else 2
+
+
+def _layout(genus, rows, longitudes, radius):
+    """The centres of the holes, their east and north, their radius and the paths of the chain; see
+    reference_surface."""
+    n_holes = 2 * genus
+    if longitudes is not None or rows == 1:
+        if longitudes is None:
+            spread = min(np.pi / (2 * genus), 0.5)  # half the angle between the centres of A_k and B_k
+            middle = 2 * np.pi * (np.arange(genus) + 0.5) / genus - np.pi
+            longitudes = np.stack([middle - spread, middle + spread], axis=1).ravel()
+        longitudes = np.asarray(longitudes, dtype=float)
+        if longitudes.shape != (n_holes,):
+            raise ValueError(f"[hypertiling] Error: longitudes must give the {n_holes} centres of the holes.")
+        gaps = np.diff(np.append(longitudes, longitudes[0] + 2 * np.pi))  # from every hole to the next, B_g to A_1 last
+        if radius is None:
+            radius = (longitudes[1] - longitudes[0]) / 4
+        if not (radius > 0 and (gaps > 2 * radius).all() and radius < np.pi / 2):
+            raise ValueError("[hypertiling] Error: the holes must not overlap: radius must be positive and the "
+                             "longitudes increasing, more than 2 radius apart, also from the last around to the first.")
+        zero = np.zeros(n_holes)
+        centers = np.stack([np.cos(longitudes), np.sin(longitudes), zero], axis=1)
+        north = np.tile([0.0, 0.0, 1.0], (n_holes, 1))
+        east = np.stack([-np.sin(longitudes), np.cos(longitudes), zero], axis=1)
+    else:
+        # A spiral of `rows` turns eastwards around the sphere, from the latitude top down to -top.  The pairs are
+        # spaced evenly along it, as on the equator for one row.
+        top = np.pi / 2 * (1 - 1 / rows)
+        theta = np.linspace(0, 2 * np.pi * rows, 1024 * rows + 1) - np.pi
+        lat = top * (1 - (theta + np.pi) / (np.pi * rows))
+        guide = np.stack([np.cos(lat) * np.cos(theta), np.cos(lat) * np.sin(theta), np.sin(lat)], axis=1)
+        run = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(guide, axis=0), axis=1))])
+        spread = min(run[-1] / (4 * genus), 0.5)
+        middle = (2 * np.arange(genus) + 1) * run[-1] / (2 * genus)
+        at = np.stack([middle - spread, middle + spread], axis=1).ravel()
+        centers = np.stack([np.interp(at, run, guide[:, i]) for i in range(3)], axis=1)
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        if radius is None:
+            radius = spread / 3  # smaller than in one row: the tubes stand out of the sphere in all directions
+        pole = np.cross(centers[0::2], centers[1::2])
+        north = np.repeat(pole / np.linalg.norm(pole, axis=1, keepdims=True), 2, axis=0)
+        east = np.cross(north, centers)
+        apart = np.arccos(np.clip(centers @ centers.T, -1, 1)) + np.eye(n_holes) * np.pi
+        if not (0 < radius < np.pi / 2 and (apart > 2 * radius).all()):
+            raise ValueError("[hypertiling] Error: the holes must not overlap: radius must be positive and less than "
+                             "half the angle between any two of them.")
+    radius = float(radius)
+    layout = _Layout(centers, east, north, radius, _path_controls(centers, east, radius))
+    problem = _layout_problem(layout)
+    if problem:
+        raise ValueError(f"[hypertiling] Error: the holes and the chain do not fit: {problem}; choose another radius, "
+                         f"longitudes or number of rows.")
+    return layout
+
+
+def _layout_problem(layout):
+    """Why the paths of a layout bend too sharply or come too close to the holes or to each other, or None.
+
+    A path must bend gently, by at most 30 degrees between 64 points evenly spaced along it, and its Bezier curve must
+    keep further than 1/2 from the centre of the sphere: else its projection onto the sphere swings round (when its
+    ends lie far apart) and the triangulation of reference_surface would not keep it as edges.
+    """
+    n_paths = len(layout.paths)
+    t = np.linspace(0, 1, 65)[1:-1]
+    along = [_along(controls, t) for controls in layout.paths]
+    for j, controls in enumerate(layout.paths):
+        u = np.linspace(0, 1, 257)[:, None]
+        curve = ((1 - u) ** 3 * controls[0] + 3 * (1 - u) ** 2 * u * controls[1] + 3 * (1 - u) * u ** 2 * controls[2]
+                 + u ** 3 * controls[3])
+        steps = np.diff(_along(controls, np.linspace(0, 1, 65)), axis=0)
+        steps /= np.linalg.norm(steps, axis=1, keepdims=True)
+        if np.linalg.norm(curve, axis=1).min() < 0.5 or ((steps[1:] * steps[:-1]).sum(axis=1) < np.cos(
+                np.pi / 6)).any():
+            return f"path {j} bends too sharply"
+    for j, points in enumerate(along):
+        to_holes = np.arccos(np.clip(points @ layout.centers.T, -1, 1))
+        own = np.zeros(len(layout.centers), dtype=bool)
+        own[[j, j + 1]] = True
+        if (to_holes[:, own] < layout.radius - 1e-9).any() or (to_holes[:, ~own] < 1.5 * layout.radius).any():
+            return f"path {j} runs into a hole"
+        for i in range(j + 1, n_paths):
+            if np.linalg.norm(points[:, None] - along[i][None], axis=2).min() < layout.radius:
+                return f"paths {j} and {i} come close"
+    return None
 
 
 _COARSE = 0.08  # the spacing of the points of a reference surface far from its holes and its chain
 
 
-def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samples=None):
-    """The unit sphere with 2g round holes on its equator, cut open along a chain of paths into a disk.
+def reference_surface(genus, *, radius=None, longitudes=None, rows=None, spacing=None, samples=None):
+    """The unit sphere with 2g round holes, cut open along a chain of paths into a disk.
 
-    The holes come in g pairs, A_k next to B_k, by default spaced evenly around the equator; the chain runs eastwards
-    along it from A_1 to B_g, see :class:`ReferenceSurface`.  The sphere is triangulated through points along the
-    circles of the holes and along the chain, evenly spaced or as given, and points spread along Fibonacci spirals
-    elsewhere, as densely near the holes and the chain and more sparsely further away.  Their convex hull is a
-    triangulation of the sphere that keeps the circles and the chain as edges, because the other points keep clear of
-    them.  Without the triangles inside the holes and cut along the chain, it is a disk, which :func:`floater` maps onto
-    the unit disk.
+    The holes come in g pairs, A_k next to B_k.  In one row, they are spaced evenly around the equator, and the chain
+    runs eastwards along it from A_1 to B_g.  In several rows, they are spaced evenly along a spiral that winds
+    eastwards around the sphere that many times, from the north down to the south; the loop of every pair runs along
+    the great circle through its holes, and the paths between the pairs follow the spiral.  See :class:`ReferenceSurface`.  The
+    sphere is triangulated through points along the circles of the holes and along the chain, evenly spaced or as given,
+    and points spread along Fibonacci spirals elsewhere, as densely near the holes and the chain and more sparsely
+    further away.  Their convex hull is a triangulation of the sphere that keeps the circles and the chain as edges,
+    because the other points keep clear of them.  Without the triangles inside the holes and cut along the chain, it is
+    a disk, which :func:`floater` maps onto the unit disk.
 
     Parameters
     ----------
@@ -1969,10 +2206,12 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
     radius : float, optional
         The angular radius of the holes.  By default a quarter of the angle between the centres of A_k and B_k.
     longitudes : array_like of float, shape (2g,), optional
-        The longitudes of the centres of the holes, increasing and less than 2 pi apart from first to last.
-        Neighbouring holes, also B_g and A_1 around the back, must keep more than 2 radius apart.  By default the pairs
-        are spaced evenly, with pi / (2g) between the centres of A_k and B_k, at most 1, and as much again between B_k
-        and A_(k + 1).
+        For holes in one row on the equator: the longitudes of their centres, increasing and less than 2 pi apart from
+        first to last.  Neighbouring holes, also B_g and A_1 around the back, must keep more than 2 radius apart.
+    rows : int, optional
+        How many times the chain winds around the sphere, by default :func:`default_rows` of the genus; ignored with
+        longitudes.  The pairs are spaced evenly along it, with as much between B_k and A_(k + 1) as between the
+        centres of A_k and B_k, which is at most 1.
     spacing : float, optional
         The angular spacing of the points along the circles and the chain (unless samples are given), and of the points
         nearest to them.  By default 1/32 of the circumference of a hole, at most 0.04.
@@ -1990,36 +2229,29 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
     Raises
     ------
     ValueError
-        If genus is not an integer >= 1, radius or spacing is out of range, or samples are not on the boundary.
+        If genus or rows is not an integer >= 1, radius or spacing is out of range, the holes overlap, a path comes
+        close to a hole or another path, or samples are not on the boundary.
 
     Examples
     --------
     >>> ref = reference_surface(2)
     >>> len(ref.segments), len(ref.intervals), bool(np.allclose(np.linalg.norm(ref.points, axis=1), 1))
     (12, 13, True)
+    >>> bool(np.allclose(reference_surface(5, rows=2).centers[:, 2], 0))  # in two rows, off the equator
+    False
     """
     genus = _at_least(genus, 1, "genus")
+    rows = default_rows(genus) if rows is None else _at_least(rows, 1, "rows")
     n_holes, n_paths = 2 * genus, 2 * genus - 1
-    if longitudes is None:
-        spread = min(np.pi / (2 * genus), 0.5)  # half the angle between the centres of A_k and B_k
-        middle = 2 * np.pi * (np.arange(genus) + 0.5) / genus - np.pi
-        longitudes = np.stack([middle - spread, middle + spread], axis=1).ravel()
-    longitudes = np.asarray(longitudes, dtype=float)
-    if longitudes.shape != (n_holes,):
-        raise ValueError(f"[hypertiling] Error: longitudes must give the {n_holes} centres of the holes.")
-    gaps = np.diff(np.append(longitudes, longitudes[0] + 2 * np.pi))  # from every hole to the next, B_g to A_1 last
-    if radius is None:
-        radius = (longitudes[1] - longitudes[0]) / 4
-    if not (radius > 0 and (gaps > 2 * radius).all() and radius < np.pi / 2):
-        raise ValueError("[hypertiling] Error: the holes must not overlap: radius must be positive and the longitudes "
-                         "increasing, more than 2 radius apart, also from the last around to the first.")
+    layout = _layout(genus, rows, longitudes, radius)
+    radius = layout.radius
     if spacing is None:
         spacing = min(0.04, 2 * np.pi * np.sin(radius) / 32)
     if not 0 < spacing <= _COARSE:
         raise ValueError(f"[hypertiling] Error: spacing must lie between 0 and {_COARSE}.")
-    radius, spacing = float(radius), float(spacing)
+    spacing = float(spacing)
     is_hole, index, start, span = _segment_table(genus)
-    arc = np.diff(longitudes) - 2 * radius  # the length of every path
+    arc = np.array([_path_length(controls) for controls in layout.paths])  # the length of every path
     length = np.where(is_hole, -span * np.sin(radius), arc[np.minimum(index, n_paths - 1)])
     intervals = 2 * np.pi * np.concatenate([[0.0], np.cumsum(length)]) / length.sum()
 
@@ -2065,7 +2297,7 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
     far = 0.7 * spacing + 3 * spacing
     while True:
         cloud = _fibonacci(int(np.ceil(4 * np.pi / (np.sqrt(3) / 2 * level ** 2))))
-        distance, slack = _clearance(cloud, longitudes, radius, hole_margin, path_margin)
+        distance, slack = _clearance(cloud, layout, hole_margin, path_margin)
         coarsest = 2 * level > _COARSE
         cloud = cloud[(slack >= 0) & (distance >= near) & ((distance < far) | coarsest)]
         if spread_out and len(spread_out[-1]) and len(cloud):  # where two levels meet, keep their points apart
@@ -2076,9 +2308,9 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
         level *= 2
         near, far = far, far + 3 * level
     points = np.concatenate(
-        [np.stack([np.cos(longitudes), np.sin(longitudes), np.zeros(n_holes)], axis=1)]
-        + [_hole_points(longitudes, radius, np.full(len(a), h), a) for h, a in enumerate(angles)]
-        + [_path_points(longitudes, radius, np.full(len(t), j), t) for j, t in enumerate(fractions)]
+        [layout.centers]
+        + [_hole_points(layout, np.full(len(a), h), a) for h, a in enumerate(angles)]
+        + [_along(layout.paths[j], t) for j, t in enumerate(fractions)]
         + spread_out)
     angle = np.full(len(points), np.nan)  # the angle of every point on a circle
     t_of = np.full(len(points), np.nan)  # the fraction of every point along its path, the ends of the path included
@@ -2134,7 +2366,8 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
     for k in range(len(loop)):
         h, j = hole_edge[edge[k]], path_edge[edge[k]]
         if h >= 0:
-            part = "all" if h in (0, n_holes - 1) else ("left" if points[u[k], 2] + points[w[k], 2] > 0 else "right")
+            on_left = (points[u[k]] + points[w[k]]) @ layout.north[h] > 0  # the north half of the circle
+            part = "all" if h in (0, n_holes - 1) else ("left" if on_left else "right")
             code[k] = code_of["hole", h, part]
         else:
             code[k] = code_of["path", j, "left" if t_of[w[k]] > t_of[u[k]] else "right"]
@@ -2158,8 +2391,8 @@ def reference_surface(genus, *, radius=None, longitudes=None, spacing=None, samp
     lengths = np.linalg.norm(np.roll(corners, -1, axis=1) - corners, axis=2)
     xy = floater(triangles, lengths, _corner_angles(0, lengths), boundary,
                  np.stack([np.cos(alpha), np.sin(alpha)], axis=1))
-    return ReferenceSurface(genus, longitudes, radius, intervals, points[n_holes:], triangles, origin - n_holes,
-                            boundary, starts, xy)
+    return ReferenceSurface(genus, layout.centers, layout.east, layout.north, radius, layout.paths, intervals,
+                            points[n_holes:], triangles, origin - n_holes, boundary, starts, xy)
 
 
 # --- the net on the sphere ---------------------------------------------------------------------------------------
@@ -2172,8 +2405,9 @@ class SpherePart(NamedTuple):
     The vertices of the net (the surface cut open into a disk, see :class:`Net`) go onto the reference surface (see
     :class:`ReferenceSurface`): every segment of the boundary onto the same segment there, each vertex at its share of
     the length of the segment.  The copies of a meridian of handle k become the circles of the holes A_k and B_k, and
-    the two sides of every path of the chain come together again on the equator.  So the drawing is one of the
-    surface cut along its meridians only, a sphere with 2g holes; the handles that glue A_k to B_k come on top.
+    the two sides of every path of the chain come together again on the chain of the reference surface.  So the drawing
+    is one of the surface cut along its meridians only, a sphere with 2g holes; the handles that glue A_k to B_k come on
+    top.
 
     Attributes
     ----------
@@ -2182,9 +2416,9 @@ class SpherePart(NamedTuple):
     reference : ReferenceSurface
         The sphere with holes it is drawn on.  Its boundary has a vertex wherever the net has one.
     xy : ndarray of float64, shape (M, 2)
-        The vertices of the net in the unit disk, mapped by :func:`floater` with the intrinsic angles and lengths, but
-        with the boundary on the intervals of the reference surface (unlike ``net.xy``, which follows the lengths of the
-        net).
+        The vertices of the net in the unit disk, mapped by :func:`floater` with the intrinsic angles and lengths (and
+        weights changed to even out the cover of the sphere, see :func:`sphere_part`), but with the boundary on the
+        intervals of the reference surface (unlike ``net.xy``, which follows the lengths of the net).
     xyz : ndarray of float64, shape (M, 3)
         Every vertex of the net on the unit sphere, outside the holes: the vertices inside the net through the disk of
         the reference surface, and those on its boundary right where their segment puts them.  The copies of a vertex
@@ -2196,7 +2430,7 @@ class SpherePart(NamedTuple):
         Where these vertices lie on their circle, as the angle in [0, 2 pi) of :class:`ReferenceSurface`; NaN for every
         other vertex.  Where the chain does not stray from the middle of the meridians (see :func:`chain`), every vertex
         of a meridian lies at the angle a on A_k and pi - a on B_k: A_k and B_k are glued like the ends of a tube bent
-        into an arch in the plane of the equator, without a twist.
+        into an arch in the plane of the great circle through their centres, without a twist.
     """
 
     net: Net
@@ -2327,6 +2561,62 @@ def _locate(xy, triangles, points):
     return _Locator(xy, triangles)(points)
 
 
+def _plane_areas(corners):
+    """The signed areas of triangles in the plane, from their corners (..., 3, 2)."""
+    u, v = corners[..., 1, :] - corners[..., 0, :], corners[..., 2, :] - corners[..., 0, :]
+    return (u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]) / 2
+
+
+def _intrinsic_areas(curvature, lengths, angles):
+    """The areas of triangles with the given sides and angles: by their angle excess (or defect) on the sphere and the
+    hyperbolic plane, by Heron's formula on the Euclidean plane."""
+    if curvature:
+        return curvature * (angles.sum(axis=1) - np.pi)
+    s = lengths.sum(axis=1) / 2
+    return np.sqrt(np.maximum(s * (s[:, None] - lengths).prod(axis=1), 0))
+
+
+def _relax(net_, reference, xy, lengths, angles, iterations):
+    """Floater's map of a net, its weights changed so that the net covers the reference surface more evenly.
+
+    Ideally every triangle of the net covers a part of the sphere in proportion to its intrinsic area.  Its area on the
+    sphere is about its area in the unit disk times the ratio of areas (in space and in the disk) of the triangle of
+    the reference surface under its centroid.  Around every vertex, the triangles together cover too much or too
+    little; the scale of the vertex (see :func:`floater`) is then multiplied by the square root of that ratio, so that
+    a vertex in a crowded place pulls its neighbours less, and the map is made again.  The weights stay positive, so
+    every map is one to one; should rounding fold a triangle all the same, the steps stop there.  Of the maps, the one
+    whose triangles have the narrowest spread of these ratios (from 5% to 95%) is returned.
+    """
+    mesh, triangles, loop = net_.mesh, net_.triangles, net_.boundary
+    n_vertices = len(net_.origin)
+    target = _intrinsic_areas(mesh.curvature, lengths, angles)
+    corners = reference.points[reference.origin[reference.triangles]]
+    in_space = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2
+    stretch = in_space / _plane_areas(reference.xy[reference.triangles])
+    locator = _Locator(reference.xy, reference.triangles)
+    positions, scale = xy[loop], np.ones(n_vertices)
+    best = None
+    for step in range(iterations + 1):
+        p = xy[triangles]
+        found, _ = locator(p.mean(axis=1))
+        area = _plane_areas(p) * stretch[found]
+        ratio = np.log(area / target * (target.sum() / area.sum()))  # 0 where the cover is even
+        spread = np.percentile(ratio, 95) - np.percentile(ratio, 5)
+        if best is None or spread < best[0]:
+            best = (spread, xy)
+        if step == iterations:
+            break
+        cover = np.bincount(triangles.ravel(), weights=np.repeat(area, 3), minlength=n_vertices)
+        share = np.bincount(triangles.ravel(), weights=np.repeat(target, 3), minlength=n_vertices)
+        scale = scale * np.sqrt(cover / share)
+        scale /= np.exp(np.log(scale).mean())  # only the ratios of the weights count
+        try:
+            xy = floater(triangles, lengths, angles, loop, positions, scale)
+        except ValueError:
+            break
+    return best[1]
+
+
 def _to_sphere(reference, xy):
     """Points of the unit disk (inside the image of the disk of a reference surface) on the unit sphere.
 
@@ -2338,7 +2628,7 @@ def _to_sphere(reference, xy):
     return p / np.linalg.norm(p, axis=1, keepdims=True)
 
 
-def sphere_part(lattice, *, radius=None, longitudes=None, spacing=None):
+def sphere_part(lattice, *, radius=None, longitudes=None, rows=None, spacing=None, relax=16):
     """Draw the surface of a lattice of genus g >= 1, cut along the meridians of its handles, on the unit sphere with
     2g holes.
 
@@ -2350,15 +2640,22 @@ def sphere_part(lattice, *, radius=None, longitudes=None, spacing=None):
     to one (Floater's theorem), and so is the map from the net to the reference surface that goes through the unit
     disk and back: every vertex inside the net goes to the point of the reference surface over the same point of the
     unit disk, and on to the sphere.  The vertices along the boundary go exactly where their segment puts them: onto the
-    circles of the holes and onto the equator.  The reference surface gets a vertex wherever the net has one on the
+    circles of the holes and onto the chain.  The reference surface gets a vertex wherever the net has one on the
     boundary, so that the net lies inside the image of the reference surface in the unit disk.
+
+    Mapped this way, the tiles crowd next to the holes and the chain, where most of the area of a hyperbolic surface
+    lies, and leave the rest of the sphere to a few large ones.  ``relax`` evens this out: it changes the weights of the
+    map of the net, again and again, so that every part of the net covers about as much of the sphere as its share of
+    the area (see :func:`floater`, ``scale``).  With positive weights, the map stays one to one.
 
     Parameters
     ----------
     lattice : Net, or anything that :func:`net` takes
         The net to draw, or a lattice (or mesh) to make it from, with the defaults of :func:`net`.
-    radius, longitudes, spacing : optional
+    radius, longitudes, rows, spacing : optional
         Passed on to :func:`reference_surface`.
+    relax : int, default 16
+        How often to change the weights; 0 for Floater's map with the intrinsic weights.
 
     Returns
     -------
@@ -2376,15 +2673,18 @@ def sphere_part(lattice, *, radius=None, longitudes=None, spacing=None):
     >>> bool(np.allclose(np.linalg.norm(part.xyz, axis=1), 1)), sorted(set(part.hole.tolist()))
     (True, [-1, 0, 1, 2, 3])
     """
+    relax = _at_least(relax, 0, "relax")
     net_ = lattice if isinstance(lattice, Net) else net(lattice)
     mesh, genus, loop = net_.mesh, net_.genus, net_.boundary
     segment, frac = _net_fractions(net_)
-    reference = reference_surface(genus, radius=radius, longitudes=longitudes, spacing=spacing,
+    reference = reference_surface(genus, radius=radius, longitudes=longitudes, rows=rows, spacing=spacing,
                                   samples=(segment, frac))
     alpha = reference.intervals[segment] + frac * np.diff(reference.intervals)[segment]
     lengths = mesh.lengths[mesh.tri_edges]
-    xy = floater(net_.triangles, lengths, _corner_angles(mesh.curvature, lengths), loop,
-                 np.stack([np.cos(alpha), np.sin(alpha)], axis=1))
+    angles = _corner_angles(mesh.curvature, lengths)
+    xy = floater(net_.triangles, lengths, angles, loop, np.stack([np.cos(alpha), np.sin(alpha)], axis=1))
+    if relax:
+        xy = _relax(net_, reference, xy, lengths, angles, relax)
     inside = np.ones(len(net_.origin), dtype=bool)
     inside[loop] = False
     xyz = np.empty((len(net_.origin), 3))
@@ -2405,50 +2705,63 @@ def sphere_part(lattice, *, radius=None, longitudes=None, spacing=None):
 # --- the handles in space ----------------------------------------------------------------------------------------
 
 
-_NORTH = np.array([0.0, 0.0, 1.0])
-
-
 class Tube(NamedTuple):
     """A handle of a :class:`SurfaceEmbedding`: a tube that glues the hole A_k of the sphere part to the hole B_k.
 
-    Its axis is an arch in the plane of the equator: from the centre of the circle of A_k straight out of the sphere,
-    over to B_k and straight back into the centre of its circle.  Its cross-sections are circles of the radius of the
-    holes, perpendicular to the axis.  The point at the angle phi on the cross-section at ring j is
+    Its axis is an arch in the plane of the great circle through the centres of A_k and B_k (the equator, for holes in
+    one row): from the centre of the circle of A_k straight out of the sphere, over to B_k and straight back into the
+    centre of its circle.  Its cross-sections are circles around the axis, perpendicular to it.  The point at the angle
+    phi on the cross-section at ring j is
 
-        ``axis[j] + radius * (cos(phi) * normal[j] + sin(phi) * (0, 0, 1))``,
+        ``axis[j] + radii[j] * (cos(phi) * normal[j] + sin(phi) * up)``,
 
-    where ``normal[j]`` lies in the plane of the equator and points to the inside of the arch.  The cross-section at the
-    first ring is the circle of A_k, with phi its angle there (see :class:`ReferenceSurface`), and the one at the last
-    ring is the circle of B_k, where phi is the angle pi - phi on the circle.  The arch is planar, so this frame is the
-    one that turns least along the axis (it is rotation-minimising): the lines phi = const run along the tube without
-    turning around it.
+    where ``up`` is the pole of that great circle (north for both holes) and ``normal[j]`` lies in its plane and points
+    to the inside of the arch.  The cross-section at the first ring is the circle of A_k, with phi its angle there (see
+    :class:`ReferenceSurface`), and the one at the last ring is the circle of B_k, where phi is the angle pi - phi on
+    the circle.  The arch is planar, so this frame is the one that turns least along the axis (it is
+    rotation-minimising): the lines phi = const run along the tube without turning around it.
+
+    At both ends the tube flares out into the sphere.  Its axis rises straight out of the hole, and its profile is an
+    arc of a circle that leaves the sphere at the rim of the hole tangentially and narrows the tube from the radius of
+    the hole to ``radius``, which it keeps along the arch.  So the surface has no edge where the tube meets the sphere.
+    Without a flare, the tube keeps the radius of the hole and meets the sphere at a right angle.
 
     The meridian of the handle is glued back in as the tube.  Its vertex ``vertices[i]`` lies at the angle ``angle[i]``
     on A_k and at the angle pi - (``angle[i]`` + ``twist[i]``) on B_k.  On the tube it runs along the line
-    phi = ``angle[i]`` + s ``twist[i]``, where s is the fraction of the length of the axis.  The twists keep the
-    vertices in their cyclic order at every s, so these lines never cross, and they are as small as they can be (the
-    sum of their absolute values is the least).  Where the handle is glued without a twist (see :class:`SpherePart`),
-    they are all zero.
+    phi = ``angle[i]`` + s ``twist[i]``, where s grows along the tube from 0 to 1.  The twists keep the vertices in
+    their cyclic order at every s, so these lines never cross, and they are as small as they can be (the sum of their
+    absolute values is the least).  Where the handle is glued without a twist (see :class:`SpherePart`), they are all
+    zero.
 
     Attributes
     ----------
     index : int
         k, for the holes A_k = 2k and B_k = 2k + 1, counted along the chain from 0.
     radius : float
-        The radius of the cross-sections: that of the circles of the holes in space, the sine of their angular radius.
+        The radius of the tube along its arch: that of the circles of the holes in space (the sine of their angular
+        radius), or less where the tube flares.
     s : ndarray of float64, shape (S,)
-        The rings, as fractions of the length of the axis: evenly spaced from 0 at A_k to 1 at B_k.
+        The rings, as fractions of the length of the tube from A_k to B_k (along the profiles of the flares and the
+        axis of the arch), increasing from 0 to 1.  They are evenly spaced along the arch and along each flare.
     axis : ndarray of float64, shape (S, 3)
         The centre of the cross-section at every ring.
     normal : ndarray of float64, shape (S, 3)
-        The unit vector at every ring in the plane of the equator, perpendicular to the axis, that points to the inside
-        of the arch.
+        The unit vector at every ring in the plane of the arch, perpendicular to the axis, that points to the inside of
+        the arch.
+    up : ndarray of float64, shape (3,)
+        The unit normal of the plane of the arch, the north of A_k and B_k.
     vertices : ndarray of int64, shape (m,)
         The vertices of the meridian (of the mesh), in the order of the meridian.
     angle : ndarray of float64, shape (m,)
         Their angles on A_k, in [0, 2 pi).
     twist : ndarray of float64, shape (m,)
         How far each of them turns around the tube from A_k to B_k.
+    radii : ndarray of float64, shape (S,)
+        The radius of the cross-section at every ring: that of the holes at the ends, ``radius`` along the arch.
+    tangent : ndarray of float64, shape (S, 3)
+        The unit tangent of the axis at every ring, in the direction of growing s.
+    slope : ndarray of float64, shape (S,)
+        How fast the radius changes along the axis there (0 along the arch).
     """
 
     index: int
@@ -2456,19 +2769,31 @@ class Tube(NamedTuple):
     s: np.ndarray
     axis: np.ndarray
     normal: np.ndarray
+    up: np.ndarray
     vertices: np.ndarray
     angle: np.ndarray
     twist: np.ndarray
+    radii: np.ndarray
+    tangent: np.ndarray
+    slope: np.ndarray
+
+    def across(self, ring, phi):
+        """The unit vectors from the axis to the points at the angles phi on the cross-sections at the rings (indices
+        into s), broadcast together."""
+        ring, phi = np.broadcast_arrays(np.asarray(ring, dtype=np.int64), np.asarray(phi, dtype=float))
+        return np.cos(phi)[..., None] * self.normal[ring] + np.sin(phi)[..., None] * self.up
 
     def points(self, ring, phi):
         """The points at the angles phi on the cross-sections at the rings (indices into s), broadcast together."""
         ring, phi = np.broadcast_arrays(np.asarray(ring, dtype=np.int64), np.asarray(phi, dtype=float))
-        return self.axis[ring] + self.radius * self.normals(ring, phi)
+        return self.axis[ring] + self.radii[ring][..., None] * self.across(ring, phi)
 
     def normals(self, ring, phi):
-        """The unit normals of the tube, pointing away from its axis, at the same points as :meth:`points`."""
+        """The outward unit normals of the tube at the same points as :meth:`points`: away from the axis along the
+        arch, and tilted along the axis where the tube flares (at the rims of the holes, the normals of the sphere)."""
         ring, phi = np.broadcast_arrays(np.asarray(ring, dtype=np.int64), np.asarray(phi, dtype=float))
-        return np.cos(phi)[..., None] * self.normal[ring] + np.sin(phi)[..., None] * _NORTH
+        slope = self.slope[ring][..., None]
+        return (self.across(ring, phi) - slope * self.tangent[ring]) / np.sqrt(1 + slope * slope)
 
 
 def _least_twist(phi_a, phi_b):
@@ -2510,14 +2835,33 @@ _AROUND = 64  # how many points around every ring of a tube check that it misses
 _BENT = 0.9  # the most that the radius of a tube may be of the radius of curvature of its axis
 
 
-def _tube(part, k, height, rings):
-    """The tube of handle k (along the chain) of a sphere part, and the interval of longitudes it covers.
+def _flare(rho, thin, pieces):
+    """The profile of a flare from the rim of a hole of angular radius rho to a tube of radius thin, at pieces + 1
+    points: how far along the axis of the hole (from the centre of the sphere), the radius, and the slope (the change of
+    the radius along the axis).
 
-    The axis is the cubic Hermite curve from the centre of the circle of A_k to that of B_k, with the tangents
-    L c_A and -L c_B, where c_A and c_B are the centres of the holes on the sphere.  So it leaves the sphere straight
-    out of A_k and returns straight into B_k, and it stays between the longitudes of A_k and B_k.  L is chosen so that
-    the middle of the axis rises height above the sphere.  Raises a ValueError if the tube is bent too sharply for its
-    radius, comes close to itself or meets the sphere.
+    The profile is an arc of the circle that touches the sphere at the rim from outside and the cylinder of radius thin
+    around the axis.  Its radius is f = (sin rho - thin) / (1 - sin rho), its centre lies at the distance f along the
+    normal of the sphere at the rim, and it turns by pi / 2 - rho, evenly spaced, from the rim to the cylinder.  Returns
+    also the length of the arc.
+    """
+    f = (np.sin(rho) - thin) / (1 - np.sin(rho))
+    psi = -np.pi / 2 - rho - (np.pi / 2 - rho) * np.linspace(0, 1, pieces + 1)  # from the centre of the arc
+    along = (1 + f) * np.cos(rho) + f * np.sin(psi)
+    width = thin + f + f * np.cos(psi)
+    width[-1] = thin
+    return along, width, -np.tan(psi), f * (np.pi / 2 - rho)
+
+
+def _tube(part, k, height, rings, flare):
+    """The tube of handle k (along the chain) of a sphere part, and its axis at _DENSE + 1 points along the arch.
+
+    The axis rises straight out of the centre of the circle of A_k while the tube flares (see _flare), and then follows
+    the cubic Hermite curve to the same point over B_k, with the tangents L c_A and -L c_B, where c_A and c_B are the
+    centres of the holes on the sphere; then it returns straight into the centre of the circle of B_k.  So it stays in
+    the plane of c_A and c_B, between the two.  L is chosen so that the middle of the axis rises height above the
+    sphere.  The flare narrows the tube by the fraction flare of the radius of the holes.  Raises a ValueError if the
+    tube is bent too sharply for its radius, comes close to itself or meets the sphere.
     """
     net_, ref = part.net, part.reference
     handle = net_.handles[net_.chain.holes[2 * k, 0]]
@@ -2531,30 +2875,42 @@ def _tube(part, k, height, rings):
         raise RuntimeError("[hypertiling] Error: internal error: a vertex of a meridian is missing on its holes.")
     twist = _least_twist(angle_a, np.pi - angle_b)
 
-    rho, (lon_a, lon_b) = ref.radius, ref.longitudes[2 * k:2 * k + 2]
-    if not lon_b - lon_a < np.pi:
-        raise ValueError("[hypertiling] Error: the handles need the two holes of every pair less than pi apart in "
-                         "longitude.")
-    radius = float(np.sin(rho))
-    rise = max(3 * radius, 1.2 * np.sin((lon_b - lon_a) / 2)) if height is None else height
-    c_a, c_b = (np.array([np.cos(lon), np.sin(lon), 0.0]) for lon in (lon_a, lon_b))
-    reach = 4 * ((1 + rise) / np.cos((lon_b - lon_a) / 2) - np.cos(rho))  # then the middle is at 1 + rise
-    ends = (np.cos(rho) * c_a, reach * c_a, np.cos(rho) * c_b, -reach * c_b)
+    rho, (c_a, c_b), up = ref.radius, ref.centers[2 * k:2 * k + 2], ref.north[2 * k]
+    apart = 2 * np.arcsin(min(np.linalg.norm(c_b - c_a) / 2, 1.0))  # the angle between the centres of the holes
+    hole = float(np.sin(rho))
+    radius = (1 - flare) * hole
+    pieces = max(2, rings // 4) if flare else 0
+    lift, width, slope, profile = _flare(rho, radius, pieces) if flare else (
+        np.array([np.cos(rho)]), np.array([hole]), np.zeros(1), 0.0)
+    base = lift[-1]  # where the arch starts and ends, along the axis of the holes
+    rise = max(3 * radius, 1.2 * np.sin(apart / 2)) if height is None else height
+    reach = 4 * ((1 + rise) / np.cos(apart / 2) - base)  # then the middle is at 1 + rise
+    ends = (base * c_a, reach * c_a, base * c_b, -reach * c_b)
     t = np.linspace(0, 1, _DENSE + 1)
     point, velocity, acceleration = _hermite(t, *ends)
     speed = np.linalg.norm(velocity, axis=1)
     run = np.concatenate([[0.0], np.cumsum((speed[1:] + speed[:-1]) / 2 * np.diff(t))])
-    s = np.linspace(0, 1, rings + 1)
-    axis, along, _ = _hermite(np.interp(s, run / run[-1], t), *ends)
-    normal = np.cross(_NORTH, along / np.linalg.norm(along, axis=1, keepdims=True))
-    tube = Tube(k, radius, s, axis, normal, vertices, angle_a, twist)
+    arch, along, _ = _hermite(np.interp(np.linspace(0, 1, rings + 1), run / run[-1], t), *ends)
+    along /= np.linalg.norm(along, axis=1, keepdims=True)
+
+    # The rings: up the flare of A_k, along the arch, down the flare of B_k (the arch starts where the flares end).
+    flat = np.ones(pieces)
+    axis = np.concatenate([lift[:-1, None] * c_a, arch, lift[::-1][1:, None] * c_b])
+    tangent = np.concatenate([flat[:, None] * c_a, along, -flat[:, None] * c_b])
+    radii = np.concatenate([width[:-1], np.full(rings + 1, radius), width[::-1][1:]])
+    slopes = np.concatenate([slope[:-1], np.zeros(rings + 1), -slope[::-1][1:]])
+    step = profile / max(pieces, 1)
+    length = np.concatenate([step * np.arange(pieces), profile + run[-1] * np.linspace(0, 1, rings + 1),
+                             profile + run[-1] + step * np.arange(1, pieces + 1)])
+    normal = np.cross(up, tangent)
+    tube = Tube(k, radius, length / length[-1], axis, normal, up, vertices, angle_a, twist, radii, tangent, slopes)
 
     problem = None
     curvature = np.linalg.norm(np.cross(velocity, acceleration), axis=1) / speed ** 3
     few = slice(None, None, 4)  # a quarter of the dense points is enough to see the legs of the arch come close
     far = np.abs(run[few, None] - run[None, few]) > np.pi * radius
     apart = np.linalg.norm(point[few, None] - point[None, few], axis=2)
-    ring = tube.points(np.arange(rings + 1)[:, None], 2 * np.pi * np.arange(_AROUND)[None] / _AROUND)
+    ring = tube.points(np.arange(len(tube.s))[:, None], 2 * np.pi * np.arange(_AROUND)[None] / _AROUND)
     if radius * curvature.max() > _BENT:
         problem = "is bent too sharply for its radius"
     elif (apart[far] <= 2 * radius).any():
@@ -2563,10 +2919,22 @@ def _tube(part, k, height, rings):
         problem = "meets the sphere"
     if problem:
         raise ValueError(f"[hypertiling] Error: the tube of handle {k} {problem}; choose another height, or another "
-                         f"radius or longitudes.")
-    middle = (lon_a + lon_b) / 2
-    off = (np.arctan2(ring[..., 1], ring[..., 0]) - middle + np.pi) % (2 * np.pi) - np.pi
-    return tube, (middle + off.min(), middle + off.max())
+                         f"radius, longitudes or number of rows.")
+    return tube, point
+
+
+def _tubes_problem(tubes, axes):
+    """Which two tubes meet, or None.  A tube is the boundary of the points within its radius of its axis (it is bent
+    gently and keeps away from itself), so two tubes miss each other where their axes keep further apart than the sum
+    of their radii."""
+    from scipy.spatial import cKDTree
+    trees = [cKDTree(axis) for axis in axes]
+    for k in range(len(tubes)):
+        for j in range(k):
+            if np.isfinite(trees[j].query(axes[k], distance_upper_bound=1.05 * (tubes[j].radius + tubes[k].radius))[
+                    0]).any():
+                return j, k
+    return None
 
 
 class SurfaceEmbedding(NamedTuple):
@@ -2802,14 +3170,13 @@ def _edge_curves(part, tubes, rotation, samples, sites):
 def _on_polygon(reference, hole, corners, theta):
     """The points at the angles theta on the polygon that the points at the angles corners (sorted) span on the circle
     of a hole: where the rays from the centre of the circle at these angles meet it."""
-    lon = reference.longitudes[hole]
-    center = np.cos(reference.radius) * np.array([np.cos(lon), np.sin(lon), 0.0])
-    east = np.array([-np.sin(lon), np.cos(lon), 0.0])
+    center = np.cos(reference.radius) * reference.centers[hole]
+    east, north = reference.east[hole], reference.north[hole]
     ext = np.concatenate([[corners[-1] - 2 * np.pi], corners, [corners[0] + 2 * np.pi]])
     k = np.searchsorted(corners, theta, side="right")  # ext[k] <= theta < ext[k + 1]
     lo, hi = ext[k], ext[k + 1]
     out = np.sin(reference.radius) * np.cos((hi - lo) / 2) / np.cos(theta - (lo + hi) / 2)
-    return center + out[:, None] * (np.cos(theta)[:, None] * east + np.sin(theta)[:, None] * _NORTH)
+    return center + out[:, None] * (np.cos(theta)[:, None] * east + np.sin(theta)[:, None] * north)
 
 
 _FINE_TILES = 0.01  # triangles of the sphere this small (longest side) are not split for sharper tiles: 2-3 pixels
@@ -2890,10 +3257,9 @@ def _surface(part, tubes, rotation, around, splits):
         k = tube.index
         corners = []  # the angles of the points of the reference surface on the circles of A_k and B_k
         for h in (2 * k, 2 * k + 1):
-            lon = ref.longitudes[h]
             on = np.abs(np.arccos(np.clip(ref.points @ ref.centers[h], -1, 1)) - ref.radius) < 1e-9
-            east = ref.points[on] @ np.array([-np.sin(lon), np.cos(lon), 0.0])
-            corners.append(np.sort(np.arctan2(ref.points[on, 2], east) % (2 * np.pi)))
+            corners.append(np.sort(np.arctan2(ref.points[on] @ ref.north[h], ref.points[on] @ ref.east[h])
+                                   % (2 * np.pi)))
         phi = _distinct(np.concatenate([corners[0], (np.pi - corners[1]) % (2 * np.pi),
                                         2 * np.pi * np.arange(around) / around]), 2 * np.pi)
         n_rings, n_phi = len(tube.s), len(phi)
@@ -2943,16 +3309,16 @@ def _meridian_curve(tube, around):
     return tube.points(np.full(len(angles), mid), angles)
 
 
-def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, longitudes=None, spacing=None,
-          height=None, samples=4, rings=32, around=48, tile_splits=3):
+def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, longitudes=None, rows=None, spacing=None,
+          relax=16, height=None, flare=0.3, samples=4, rings=32, around=48, tile_splits=3):
     """Draw a lattice of genus g >= 1 on its surface in space: a sphere with g handles.
 
-    The surface is cut open into a net (:func:`net`), the net is drawn on the unit sphere with 2g holes on the equator
-    (:func:`sphere_part`), and every pair of holes A_k, B_k is joined by a tube that arches out of the sphere in the
-    plane of the equator (see :class:`Tube`).  Every meridian becomes a tube, and the edges of the lattice that cross
-    it run along it, on lines that do not cross.  Every step is one to one, so the drawing is an embedding of the
-    lattice that keeps its rotation system.  It shows its topology, not its geometry: the tiles are stretched, most of
-    all next to the handles.
+    The surface is cut open into a net (:func:`net`), the net is drawn on the unit sphere with 2g holes on the equator,
+    or along a spiral in several rows (:func:`sphere_part`), and every pair of holes A_k, B_k is joined by a tube that
+    arches out of the sphere in the plane of the great circle through them and flares into it at both ends (see
+    :class:`Tube`).  Every meridian becomes a tube, and the edges of the lattice that cross it run along it, on lines
+    that do not cross.  Every step is one to one, so the drawing is an embedding of the lattice that keeps its rotation
+    system.  It shows its topology, not its geometry: the tiles are stretched, most of all next to the handles.
 
     Only simple lattices are drawn (``simple=True`` in :func:`hypertiling.pbc.pbc_menu`): no edge joins a site to
     itself, and no two sites share more than one edge.
@@ -2964,12 +3330,19 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
         which are used as they are.
     refine, max_refine, roots, seed : optional
         Passed on to :func:`net` (refine only for a lattice, none of them for a net or a sphere part).
-    radius, longitudes, spacing : optional
+    radius, longitudes, rows, spacing : optional
         Passed on to :func:`reference_surface`: where the holes are and how large (not for a sphere part, which has its
         reference surface).
+    relax : int, default 16
+        Passed on to :func:`sphere_part`: how often to even out the cover of the sphere (not for a sphere part).
     height : float, optional
         How far the middle of the axis of every tube rises above the sphere.  By default three times the radius of a
         tube, or 0.6 times the distance between the centres of its holes if that is more.
+    flare : float, default 0.3
+        How much narrower than the holes the tubes are along their arches, as a fraction of the radius of the holes,
+        between 0 and 1.  The tubes flare out into the sphere and leave it tangentially, so that the surface has no
+        crease there (see :class:`Tube`).  0 for tubes as wide as the holes, which meet the sphere at a right
+        angle.
     samples : int, default 4
         How many pieces at least every step of a polyline (an edge of the mesh) gets in the curves on the sphere.  The
         pieces get more corners where the step crosses an edge of the reference surface, which keeps the curve the
@@ -3007,6 +3380,8 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
     around, tile_splits = _at_least(around, 3, "around"), _at_least(tile_splits, 0, "tile_splits")
     if height is not None and not (isinstance(height, (int, float, np.floating)) and height > 0):
         raise ValueError("[hypertiling] Error: height must be a number > 0.")
+    if not (isinstance(flare, (int, float, np.floating)) and 0 <= flare < 1):
+        raise ValueError("[hypertiling] Error: flare must be a number from 0 to below 1.")
     if isinstance(lattice, SpherePart):
         part, mesh = lattice, lattice.net.mesh
     else:
@@ -3023,15 +3398,14 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
         raise ValueError(f"[hypertiling] Error: embed draws simple lattices only, but in this one {problem}.")
     if not isinstance(lattice, SpherePart):
         net_ = lattice if isinstance(lattice, Net) else net(mesh, max_refine=max_refine, roots=roots, seed=seed)
-        part = sphere_part(net_, radius=radius, longitudes=longitudes, spacing=spacing)
+        part = sphere_part(net_, radius=radius, longitudes=longitudes, rows=rows, spacing=spacing, relax=relax)
 
     mesh, genus = part.net.mesh, part.genus
-    built = [_tube(part, k, height, rings) for k in range(genus)]
+    built = [_tube(part, k, height, rings, float(flare)) for k in range(genus)]
     tubes = [tube for tube, _ in built]
-    span = np.array([extent for _, extent in built])
-    if (span[1:, 0] <= span[:-1, 1]).any() or span[0, 0] + 2 * np.pi <= span[-1, 1]:
+    if _tubes_problem(tubes, [axis for _, axis in built]):
         raise ValueError("[hypertiling] Error: the tubes of two handles meet; choose a smaller height or radius, or "
-                         "other longitudes.")
+                         "other longitudes or number of rows.")
     rotation = _rotation(mesh)
     n_sites = int(np.count_nonzero(mesh.kind == SITE))
     sites = part.xyz[np.searchsorted(part.net.origin, np.arange(n_sites))]

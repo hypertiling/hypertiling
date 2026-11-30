@@ -2,12 +2,15 @@
 
 :func:`plot_pbc_graph_3d` draws a lattice on its closed surface in space, a sphere with g handles (see
 :func:`hypertiling.pbc.surface.embed`): interactively with plotly (an optional dependency, ``pip install
-hypertiling[plot3d]``), or as a static picture with matplotlib.
+hypertiling[plot3d]``), or as a static picture with matplotlib.  Values or colours on the sites and on the edges show
+data on the lattice.
 
 :func:`plot_net` draws the net of a surface: the surface cut open into a disk along the meridians of its handles
 and a chain of paths, see :func:`hypertiling.pbc.surface.net`, with the lattice on it.  Every piece of the boundary
 appears twice, once for each side of the cut, and the two copies are glued back together on the surface.
 """
+
+from typing import NamedTuple
 
 import numpy as np
 
@@ -23,6 +26,10 @@ _TILES = ["#f2f2f2", "#e3e3e3", "#d6d6d6", "#ebebeb", "#dcdcdc", "#cfcfcf"]  # p
 # Colour scales for site values, from low to high.  Values of one sign take one hue, light to dark; values of both
 # signs (an eigenvector, spins) take blue below 0 and red above, with gray at 0 and the same lightness on both arms.
 SEQUENTIAL = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
+# Edge values of one sign take a hue of their own, which neither scale of the sites uses, and start dark enough (2.2:1
+# against white) that thin lines with small values stay visible.  Steps of the categorical green in OKLCH, lightness
+# 0.74 down to 0.37 (the darkest blue), validated as an ordinal ramp.
+EDGE_SEQUENTIAL = ["#84bb83", "#66a665", "#479147", "#237d28", "#01660f", "#014f0a"]
 DIVERGING = ["#0e3d7e", "#1757ac", "#257de0", "#6aabf1", "#9dc8f7", "#efefef",
              "#f4b0aa", "#ea8780", "#d04947", "#9d2b2c", "#721c1d"]
 
@@ -169,37 +176,92 @@ _TILES_3D = ["#f2f2f2", "#cdcdcd", "#e0e0e0", "#bababa", "#e9e9e9", "#d6d6d6"]  
 _VIEW = (35.0, -60.0)  # elevation and azimuth of the default view, in degrees
 
 
-def _site_values(site_values, n_sites):
-    """site_values as a float array of one finite value per site, or None."""
-    if site_values is None:
+def _values(values, count, what):
+    """values as a float array of one finite value per site or edge (what), or None."""
+    if values is None:
         return None
-    values = np.asarray(site_values, dtype=float)
-    if values.shape != (n_sites,):
-        raise ValueError(f"[hypertiling] Error: site_values needs one value for each of the {n_sites} sites.")
+    values = np.asarray(values, dtype=float)
+    if values.shape != (count,):
+        raise ValueError(f"[hypertiling] Error: {what}_values needs one value for each of the {count} {what}s.")
     if not np.isfinite(values).all():
-        raise ValueError("[hypertiling] Error: site_values must be finite.")
+        raise ValueError(f"[hypertiling] Error: {what}_values must be finite.")
     return values
 
 
-def _value_scale(values, cmap):
-    """The colours of the scale for site values (low to high, hex) and its range.
+def _colors(colors, count, what):
+    """Colours for the sites or edges (what), as hex strings, one for each: from one colour or one for each."""
+    if colors is None:
+        return None
+    from matplotlib.colors import is_color_like, to_hex
 
-    By default, values of both signs get DIVERGING, symmetric around 0, and values of one sign SEQUENTIAL from the
-    least to the greatest; cmap, a matplotlib colormap or its name, replaces either.
+    if isinstance(colors, str) or (is_color_like(colors) and np.ndim(colors) == 1 and count not in (3, 4)):
+        colors = [colors] * count
+    if len(colors) != count or not all(is_color_like(c) for c in colors):
+        raise ValueError(f"[hypertiling] Error: {what}_colors needs one colour, or one for each of the {count} "
+                         f"{what}s.")
+    return [to_hex(c, keep_alpha=False) for c in colors]
+
+
+def _value_scale(values, cmap, vmin=None, vmax=None, sequential=SEQUENTIAL):
+    """The colours of the scale for values (low to high, hex) and its range.
+
+    The range runs from the least to the greatest value, or from vmin to vmax where given.  By default, a range with
+    both signs gets DIVERGING, made symmetric around 0, and a range of one sign sequential (SEQUENTIAL for sites,
+    EDGE_SEQUENTIAL for edges); cmap, a matplotlib colormap or its name, replaces either, over the range as it is.
     """
-    lo, hi = float(values.min()), float(values.max())
+    lo = float(values.min()) if vmin is None else float(vmin)
+    hi = float(values.max()) if vmax is None else float(vmax)
+    if lo > hi:
+        raise ValueError("[hypertiling] Error: vmin must not be greater than vmax.")
     if cmap is None and lo < 0 < hi:
         top = max(-lo, hi)
         return DIVERGING, -top, top
     if lo == hi:
         lo, hi = lo - 0.5, hi + 0.5
     if cmap is None:
-        return SEQUENTIAL, lo, hi
+        return sequential, lo, hi
     import matplotlib
     from matplotlib.colors import to_hex
 
     colormap = matplotlib.colormaps[cmap] if isinstance(cmap, str) else cmap
     return [to_hex(colormap(x)) for x in np.linspace(0, 1, 11)], lo, hi
+
+
+class _Style(NamedTuple):
+    """What colours the sites (and their tiles) and the edges get: values on a scale (colours, low, high), explicit
+    colours (hex, one each), or neither (None)."""
+
+    site_values: np.ndarray
+    site_scale: tuple
+    site_colors: list
+    edge_values: np.ndarray
+    edge_scale: tuple
+    edge_colors: list
+
+
+def _style(emb, site_values, site_colors, edge_values, edge_colors, cmap, vmin, vmax):
+    """The colours of a picture, checked; see plot_pbc_graph_3d."""
+    n_sites, n_edges = len(emb.sites), len(emb.edges)
+    if site_values is not None and site_colors is not None:
+        raise ValueError("[hypertiling] Error: give site_values or site_colors, not both.")
+    if edge_values is not None and edge_colors is not None:
+        raise ValueError("[hypertiling] Error: give edge_values or edge_colors, not both.")
+    site_values, edge_values = _values(site_values, n_sites, "site"), _values(edge_values, n_edges, "edge")
+    return _Style(site_values, None if site_values is None else _value_scale(site_values, cmap, vmin, vmax),
+                  _colors(site_colors, n_sites, "site"),
+                  edge_values,
+                  None if edge_values is None else _value_scale(edge_values, cmap, vmin, vmax, EDGE_SEQUENTIAL),
+                  _colors(edge_colors, n_edges, "edge"))
+
+
+def _categories(colors):
+    """Distinct colours as a stepped plotly colour scale, and the index of every colour in it: numbers are more compact
+    in a page than colours, and plotly takes a colour scale where it takes no list of colours."""
+    palette, index = np.unique(np.asarray(colors), return_inverse=True)
+    palette = palette.tolist() * (2 if len(palette) == 1 else 1)
+    steps = np.repeat(np.linspace(0, 1, len(palette) + 1), 2)[1:-1].reshape(-1, 2)
+    scale = [[x, c] for pair, c in zip(steps, palette) for x in pair]
+    return scale, index, (-0.5, len(palette) - 0.5)
 
 
 def _neighbours(edges, n_sites):
@@ -243,7 +305,15 @@ def _joined(curves):
     return rows, index
 
 
-def _plotly_figure(emb, values, scale, tiles, meridians, title, view):
+def _colorscale(colors):
+    return [[x, c] for x, c in zip(np.linspace(0, 1, len(colors)), colors)]
+
+
+def _colorbar(title, x):
+    return dict(title=dict(text=title), thickness=14, len=0.6, x=x)
+
+
+def _plotly_figure(emb, style, tiles, meridians, title, view):
     go = _plotly()
     curves, sites, rings = _lifted(emb)
     n_sites = len(emb.sites)
@@ -252,28 +322,41 @@ def _plotly_figure(emb, values, scale, tiles, meridians, title, view):
                 hoverinfo="skip", flatshading=False, showscale=False,
                 lighting=dict(ambient=0.55, diffuse=0.55, specular=0.08, roughness=0.8, fresnel=0.05),
                 lightposition=dict(x=1e4, y=-1e4, z=3e4))
-    colorscale = None
-    if values is not None:
-        colors, lo, hi = scale
-        colorscale = [[x, c] for x, c in zip(np.linspace(0, 1, len(colors)), colors)]
-    if tiles and values is not None:
-        mesh.update(intensity=values[emb.site], intensitymode="cell", colorscale=colorscale, cmin=lo, cmax=hi)
+    bars = 0  # colour bars so far, side by side
+    if tiles and style.site_values is not None:
+        colors, lo, hi = style.site_scale
+        mesh.update(intensity=style.site_values[emb.site], intensitymode="cell", colorscale=_colorscale(colors),
+                    cmin=lo, cmax=hi)
     elif tiles:  # a colour index for every triangle, on a scale of steps: numbers are more compact than colours
-        tile = _tile_colors(_neighbours(emb.edges, n_sites)) % len(_TILES_3D)
-        steps = np.repeat(np.linspace(0, 1, len(_TILES_3D) + 1), 2)[1:-1].reshape(-1, 2)
-        mesh.update(intensity=tile[emb.site].astype(np.int8), intensitymode="cell", cmin=-0.5,
-                    cmax=len(_TILES_3D) - 0.5, colorscale=[[x, c] for pair, c in zip(steps, _TILES_3D) for x in pair])
+        if style.site_colors is not None:
+            scale, index, (lo, hi) = _categories(style.site_colors)
+        else:
+            tile = _tile_colors(_neighbours(emb.edges, n_sites)) % len(_TILES_3D)
+            scale, index, (lo, hi) = _categories(np.array(_TILES_3D)[tile])
+        mesh.update(intensity=index[emb.site].astype(np.int16), intensitymode="cell", cmin=lo, cmax=hi,
+                    colorscale=scale)
     else:
         mesh.update(color=_SURFACE)
     traces = [go.Mesh3d(**mesh)]
 
     xyz, index = _joined(curves)
-    ends = np.vstack([emb.edges, [[-1, -1]]])[np.where(np.isnan(xyz[:, 0]), len(emb.edges), index)]
-    traces.append(go.Scatter3d(x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2], mode="lines", name="edges",
-                               line=dict(color=_INK, width=3), connectgaps=False, showlegend=False,
-                               customdata=np.column_stack([index, ends]),
-                               hovertemplate="edge %{customdata[0]}: sites %{customdata[1]} and %{customdata[2]}"
-                                             "<extra></extra>"))
+    gap = np.isnan(xyz[:, 0])
+    ends = np.vstack([emb.edges, [[-1, -1]]])[np.where(gap, len(emb.edges), index)]
+    line = dict(color=_INK, width=3)
+    if style.edge_values is not None:
+        colors, lo, hi = style.edge_scale
+        line.update(color=np.where(gap, lo, style.edge_values[index]), colorscale=_colorscale(colors), cmin=lo,
+                    cmax=hi, showscale=True, colorbar=_colorbar("edge value", 1.0), width=5)
+        bars += 1
+        hover = "edge %{customdata[0]}: sites %{customdata[1]} and %{customdata[2]}, value %{line.color:.4g}"
+    else:
+        if style.edge_colors is not None:
+            scale, which, (lo, hi) = _categories(style.edge_colors)
+            line.update(color=which[index], colorscale=scale, cmin=lo, cmax=hi, width=5)
+        hover = "edge %{customdata[0]}: sites %{customdata[1]} and %{customdata[2]}"
+    traces.append(go.Scatter3d(x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2], mode="lines", name="edges", line=line,
+                               connectgaps=False, showlegend=False, customdata=np.column_stack([index, ends]),
+                               hovertemplate=hover + "<extra></extra>"))
     if meridians:
         for k, ring in enumerate(rings):
             color = HANDLE_COLORS[k] if k < len(HANDLE_COLORS) else _OTHER
@@ -282,10 +365,13 @@ def _plotly_figure(emb, values, scale, tiles, meridians, title, view):
                                        hoverinfo="name"))
     marker = dict(size=5, color=_INK)
     text = [f"site {c}" for c in range(n_sites)]
-    if values is not None:
-        marker.update(size=6, color=values, colorscale=colorscale, cmin=lo, cmax=hi, line=dict(color=_INK, width=1),
-                      colorbar=dict(title=dict(text="site value"), thickness=14, len=0.6))
-        text = [f"site {c}: {x:.4g}" for c, x in enumerate(values)]
+    if style.site_values is not None:
+        colors, lo, hi = style.site_scale
+        marker.update(size=6, color=style.site_values, colorscale=_colorscale(colors), cmin=lo, cmax=hi,
+                      line=dict(color=_INK, width=1), colorbar=_colorbar("site value", 1.0 + 0.12 * bars))
+        text = [f"site {c}: {x:.4g}" for c, x in enumerate(style.site_values)]
+    elif style.site_colors is not None:
+        marker.update(size=6, color=style.site_colors, line=dict(color=_INK, width=1))
     traces.append(go.Scatter3d(x=sites[:, 0], y=sites[:, 1], z=sites[:, 2], mode="markers", name="sites",
                                marker=marker, hovertext=text, hoverinfo="text", showlegend=False))
 
@@ -294,9 +380,11 @@ def _plotly_figure(emb, values, scale, tiles, meridians, title, view):
     box = extent / extent.max()  # the largest side 1, so that one distance of the eye frames every surface alike
     eye = 1.3 * _toward(view)
     fig = go.Figure(traces)
-    fig.update_layout(title=dict(text=title, font=dict(color=_INK)) if title else None, showlegend=bool(meridians),
+    lines = title.split("\n") if title else []  # the first line as the title, the others smaller below it
+    text = lines[0] + "".join(f"<br><span style='font-size:13px'>{line}</span>" for line in lines[1:]) if lines else ""
+    fig.update_layout(title=dict(text=text, font=dict(color=_INK)) if title else None, showlegend=bool(meridians),
                       legend=dict(x=0, y=1, bgcolor="rgba(0,0,0,0)"), paper_bgcolor="white",
-                      margin=dict(l=0, r=0, b=0, t=48 if title else 0),
+                      margin=dict(l=0, r=0, b=0, t=30 + 20 * len(lines) if title else 0),
                       scene=dict(xaxis=hidden, yaxis=hidden, zaxis=hidden, aspectmode="manual", bgcolor="white",
                                  aspectratio=dict(x=box[0], y=box[1], z=box[2]),
                                  camera=dict(eye=dict(x=eye[0], y=eye[1], z=eye[2]), up=dict(x=0, y=0, z=1))))
@@ -347,8 +435,9 @@ def _visible(points, vertices, triangles, toward, cells=256, slack=1e-3):
     return np.bincount(point[inside & nearer], minlength=len(points)) == 0
 
 
-def _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax):
+def _matplotlib_axes(emb, style, tiles, meridians, title, view, ax):
     import matplotlib.pyplot as plt
+    from matplotlib.cm import ScalarMappable
     from matplotlib.colors import LinearSegmentedColormap, Normalize, to_rgba_array
     from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
@@ -359,11 +448,16 @@ def _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax):
     curves, sites, rings = _lifted(emb)
     n_sites, toward = len(emb.sites), _toward(view)
     v, tri = emb.vertices, emb.triangles
-    if values is not None:
-        colors, lo, hi = scale
-        colormap, norm = LinearSegmentedColormap.from_list("site values", colors), Normalize(lo, hi)
-    if tiles and values is not None:
-        face = colormap(norm(values[emb.site]))
+
+    def scale(colors_lo_hi):
+        colors, lo, hi = colors_lo_hi
+        return LinearSegmentedColormap.from_list("values", colors), Normalize(lo, hi)
+
+    if tiles and style.site_values is not None:
+        colormap, norm = scale(style.site_scale)
+        face = colormap(norm(style.site_values[emb.site]))
+    elif tiles and style.site_colors is not None:
+        face = to_rgba_array(style.site_colors)[emb.site]
     elif tiles:
         tile = _tile_colors(_neighbours(emb.edges, n_sites)) % len(_TILES_3D)
         face = to_rgba_array(np.array(_TILES_3D)[tile][emb.site])
@@ -386,8 +480,18 @@ def _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax):
         both = ok[1:] & ok[:-1]
         return np.stack([curve[:-1][both], curve[1:][both]], axis=1)
 
-    ax.add_collection3d(Line3DCollection(np.concatenate([pieces(c, ok) for c, ok in zip(curves, split)]),
-                                         colors=_INK, linewidths=0.9, zorder=3))
+    drawn = [pieces(c, ok) for c, ok in zip(curves, split)]
+    owner = np.repeat(np.arange(len(curves)), [len(d) for d in drawn])  # the edge of every piece
+    edges = Line3DCollection(np.concatenate(drawn), colors=_INK, linewidths=0.9, zorder=3)
+    if style.edge_values is not None:
+        colormap, norm = scale(style.edge_scale)
+        edges.set_color(colormap(norm(style.edge_values[owner])))
+        edges.set_linewidth(1.6)
+        plt.colorbar(ScalarMappable(norm, colormap), ax=ax, shrink=0.6, pad=0.02, label="edge value")
+    elif style.edge_colors is not None:
+        edges.set_color(to_rgba_array(style.edge_colors)[owner])
+        edges.set_linewidth(1.6)
+    ax.add_collection3d(edges)
     if meridians:
         for k, (ring, ok) in enumerate(zip(rings, split[len(curves):])):
             color = HANDLE_COLORS[k] if k < len(HANDLE_COLORS) else _OTHER
@@ -395,10 +499,14 @@ def _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax):
                                                  label=f"meridian of handle {k + 1}"))
         ax.legend(loc="upper left", frameon=False, fontsize=9)
     front = seen[-n_sites:]
-    if values is not None:
-        dots = ax.scatter(*sites[front].T, c=values[front], cmap=colormap, norm=norm, s=30, edgecolors=_INK,
-                          linewidths=0.6, depthshade=False, zorder=4)
+    if style.site_values is not None:
+        colormap, norm = scale(style.site_scale)
+        dots = ax.scatter(*sites[front].T, c=style.site_values[front], cmap=colormap, norm=norm, s=30,
+                          edgecolors=_INK, linewidths=0.6, depthshade=False, zorder=4)
         plt.colorbar(dots, ax=ax, shrink=0.6, pad=0.02, label="site value")
+    elif style.site_colors is not None:
+        ax.scatter(*sites[front].T, c=np.array(style.site_colors)[front], s=30, edgecolors=_INK, linewidths=0.6,
+                   depthshade=False, zorder=4)
     else:
         ax.scatter(*sites[front].T, s=12, color=_INK, depthshade=False, zorder=4)
 
@@ -411,19 +519,23 @@ def _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax):
     ax.view_init(elev=view[0], azim=view[1])
     ax.set_axis_off()
     if title:
-        ax.set_title(title)
+        ax.set_title(title, fontsize=10 if "\n" in title else None)
     return ax
 
 
-def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, backend="plotly", cmap=None,
-                      title=None, view=_VIEW, ax=None):
+def plot_pbc_graph_3d(emb, *, site_values=None, site_colors=None, edge_values=None, edge_colors=None, tiles=True,
+                      meridians=False, backend="plotly", cmap=None, vmin=None, vmax=None, title=None, view=_VIEW,
+                      ax=None):
     """Draw a lattice on its closed surface in space: a sphere with g handles.
 
     The surface comes from :func:`hypertiling.pbc.surface.embed`: the sphere carries all sites, and every handle is a
-    tube that arches out of the sphere in the plane of the equator.  The edges of the lattice are drawn as curves on
+    tube that arches out of the sphere and flares into it at both ends.  The edges of the lattice are drawn as curves on
     the surface that keep the rotation system (around every site, the edges leave in the order of its neighbours) and
     never cross.  The tiles, the p-gons around the sites, are shaded so that neighbours differ.  The picture shows the
     topology of the lattice, not its geometry: the tiles are stretched, most of all next to the handles.
+
+    Data on the lattice can colour the sites (and their tiles) and the edges: numbers on a colour scale (an eigenvector,
+    a spin configuration, a bond energy or current), or colours chosen for each (sublattices, a colouring).
 
     With plotly, the picture is interactive (rotate, zoom, hover over sites and edges) and saves as a standalone web
     page with ``fig.write_html("lattice.html")``.  plotly is an optional dependency: ``pip install
@@ -437,7 +549,15 @@ def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, bac
         Only simple lattices of genus >= 1 can be drawn (``pbc_menu(p, q, simple=True)``).
     site_values : array_like of float, shape (n,), optional
         A value for every site, such as an eigenvector or a spin configuration, shown as the colour of the sites and,
-        with tiles, of their tiles.
+        with tiles, of their tiles, with a colour bar.
+    site_colors : colour or sequence of n colours, optional
+        Instead of site_values: the colour of the sites and their tiles, as matplotlib takes colours ("tab:red",
+        "#1f77b4", (0.2, 0.4, 0.6)); one colour for all, or one for every site.
+    edge_values : array_like of float, shape (E,), optional
+        A value for every edge, numbered as the sides of the lattice name them (``emb.edges``), shown as the colour of
+        the edges, with a colour bar of its own.
+    edge_colors : colour or sequence of E colours, optional
+        Instead of edge_values: the colour of the edges, one for all or one for every edge.
     tiles : bool, default True
         Shade the tile of every site.
     meridians : bool, default False
@@ -445,12 +565,18 @@ def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, bac
         cut open (see :func:`plot_net`, which uses the same colours).
     backend : {"plotly", "matplotlib"}, default "plotly"
     cmap : str or matplotlib colormap, optional
-        The colour scale for site_values.  By default, values of both signs get a diverging scale centred at 0 (blue
-        below, red above) and values of one sign a sequential blue scale.
+        The colour scale for site_values and edge_values.  By default, values of both signs get a diverging scale
+        symmetric around 0 (blue below, red above), site values of one sign a sequential blue scale and edge values of
+        one sign a sequential green one.
+    vmin, vmax : float, optional
+        The range of the colour scale, for site values and edge values alike, so that pictures of different data can be
+        compared; by default the least and the greatest value.  Values outside it take the colour at its end.  A range
+        around 0 is made symmetric for the diverging scale; with cmap it is used as given.
     title : str, optional
+        Lines separated by ``"\n"``; with plotly, the lines after the first are set smaller.
     view : (float, float), default (35, -60)
         Elevation and azimuth of the eye in degrees, as in matplotlib's ``view_init``.  The handles lie around the
-        equator (elevation 0) with their openings facing up.
+        equator (elevation 0), or along a spiral in several rows at high genus.
     ax : mpl_toolkits.mplot3d.axes3d.Axes3D, optional
         Where to draw with matplotlib; a new figure if not given.
 
@@ -462,7 +588,8 @@ def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, bac
     Raises
     ------
     ValueError
-        For an unknown backend, site_values of the wrong shape, or as :func:`hypertiling.pbc.surface.embed` raises.
+        For an unknown backend, values or colours of the wrong number or kind, both values and colours for the sites
+        or for the edges, vmin > vmax, or as :func:`hypertiling.pbc.surface.embed` raises.
     ImportError
         If backend is "plotly" and plotly is not installed.
 
@@ -473,7 +600,8 @@ def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, bac
     >>> from hypertiling.pbc import HyperbolicPBCGraph
     >>> emb = surface.embed(HyperbolicPBCGraph(3, 8, "R2.1"))
     >>> ax = plot_pbc_graph_3d(emb, backend="matplotlib")
-    >>> fig = plot_pbc_graph_3d(emb)  # doctest: +SKIP
+    >>> ax = plot_pbc_graph_3d(emb, backend="matplotlib", site_colors=["tab:orange", "tab:blue"] * 8)
+    >>> fig = plot_pbc_graph_3d(emb, edge_values=np.arange(24.0))  # doctest: +SKIP
     >>> fig.write_html("R2.1.html")  # doctest: +SKIP
     """
     if backend not in ("plotly", "matplotlib"):
@@ -484,9 +612,8 @@ def plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, bac
         _plotly()  # fail early, before the embedding
     if not isinstance(emb, surface.SurfaceEmbedding):
         emb = surface.embed(emb)
-    values = _site_values(site_values, len(emb.sites))
-    scale = None if values is None else _value_scale(values, cmap)
+    style = _style(emb, site_values, site_colors, edge_values, edge_colors, cmap, vmin, vmax)
     view = tuple(float(x) for x in view)
     if backend == "plotly":
-        return _plotly_figure(emb, values, scale, tiles, meridians, title, view)
-    return _matplotlib_axes(emb, values, scale, tiles, meridians, title, view, ax)
+        return _plotly_figure(emb, style, tiles, meridians, title, view)
+    return _matplotlib_axes(emb, style, tiles, meridians, title, view, ax)

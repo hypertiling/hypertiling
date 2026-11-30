@@ -98,6 +98,50 @@ def test_value_scale():
     assert pbc3d._value_scale(np.array([-2.0, -1.0]), None) == (pbc3d.SEQUENTIAL, -2.0, -1.0)
     colors, lo, hi = pbc3d._value_scale(np.array([-1.0, 2.0]), "Greens")
     assert (lo, hi) == (-1.0, 2.0) and len(colors) == 11
+    # a given range: as it is, made symmetric for the diverging scale, or only one end of it
+    assert pbc3d._value_scale(np.array([0.2, 0.5]), None, 0, 1) == (pbc3d.SEQUENTIAL, 0.0, 1.0)
+    assert pbc3d._value_scale(np.array([0.2, 0.5]), None, -1, 3) == (pbc3d.DIVERGING, -3.0, 3.0)
+    assert pbc3d._value_scale(np.array([0.2, 0.5]), None, vmax=4)[1:] == (0.2, 4.0)
+    assert pbc3d._value_scale(np.array([0.2, 0.5]), "Greens", -1, 3)[1:] == (-1.0, 3.0)
+    with pytest.raises(ValueError, match="vmin must not be greater than vmax"):
+        pbc3d._value_scale(np.array([0.2, 0.5]), None, 2, 1)
+
+
+def test_colors():
+    assert pbc3d._colors("red", 3, "site") == ["#ff0000"] * 3
+    assert pbc3d._colors((0.0, 0.0, 1.0), 2, "site") == ["#0000ff"] * 2  # one colour as a tuple
+    assert pbc3d._colors([(0.0, 0.0, 1.0), "k", "tab:orange"], 3, "edge") == ["#0000ff", "#000000", "#ff7f0e"]
+    for bad in (["red"] * 2, [0.5, 0.2, 0.1, 0.0], "no colour"):
+        with pytest.raises(ValueError, match="site_colors needs one colour, or one for each of the 4 sites"):
+            pbc3d._colors(bad, 4, "site")
+
+
+def test_plotly_figure_with_colors_and_edge_values():
+    """Site colours shade the sites and their tiles; edge values colour the edges on a scale with its own colour bar,
+    beside that of site values; edge colours colour each edge."""
+    emb = _embedding()
+    n_edges = len(emb.edges)
+    palette = ["#d62728", "#1f77b4"]
+    sublattice = np.arange(16) % 2
+    fig = plot_pbc_graph_3d(emb, site_colors=[palette[x] for x in sublattice], edge_values=np.arange(n_edges) - 3.0)
+    mesh, edges, sites = fig.data
+    assert [c for _, c in mesh.colorscale] == [c for c in sorted(palette) for _ in range(2)]  # two stops each
+    np.testing.assert_array_equal(mesh.intensity, np.searchsorted(sorted(palette), np.array(palette)[sublattice])[
+        emb.site])
+    assert list(sites.marker.color) == [palette[x] for x in sublattice]
+    _, index = pbc3d._joined(emb.curves)
+    gap = np.isnan(np.asarray(edges.x, dtype=float))
+    np.testing.assert_array_equal(np.asarray(edges.line.color)[~gap], np.arange(n_edges)[index[~gap]] - 3.0)
+    assert (edges.line.cmin, edges.line.cmax) == (-20, 20) and edges.line.showscale  # both signs: symmetric
+    assert edges.line.colorbar.title.text == "edge value"
+    fig = plot_pbc_graph_3d(emb, site_values=np.arange(16.0), edge_values=np.ones(n_edges), vmin=0, vmax=30)
+    assert (fig.data[1].line.cmin, fig.data[1].line.cmax) == (0, 30) and fig.data[-1].marker.cmax == 30
+    assert [c for _, c in fig.data[1].line.colorscale] == pbc3d.EDGE_SEQUENTIAL  # one sign: green, not the sites' blue
+    assert [c for _, c in fig.data[-1].marker.colorscale] == pbc3d.SEQUENTIAL
+    assert fig.data[1].line.colorbar.x < fig.data[-1].marker.colorbar.x  # side by side
+    fig = plot_pbc_graph_3d(emb, edge_colors=["#2ca02c"] * (n_edges - 1) + ["#9467bd"], tiles=False)
+    line = np.asarray(fig.data[1].line.color)[~gap]
+    assert set(line[index[~gap] < n_edges - 1]) == {0} and set(line[index[~gap] == n_edges - 1]) == {1}
 
 
 def test_matplotlib_axes():
@@ -109,13 +153,48 @@ def test_matplotlib_axes():
     dots = [c for c in ax.collections if isinstance(c, Path3DCollection)]
     assert len(surfaces) == 1 and len(surfaces[0].get_facecolor()) == len(emb.triangles)
     assert len(lines) == 3 and [c.get_label() for c in lines[1:]] == ["meridian of handle 1", "meridian of handle 2"]
-    drawn = sum(len(segments) for segments in lines[0].get_segments())
+    drawn = len(lines[0].get_segments())
     assert 0 < drawn < sum(len(c) - 1 for c in emb.curves)  # the pieces behind the surface are left out
     assert len(dots) == 1 and 0 < len(dots[0].get_offsets()) < 16  # and so are the sites
     assert ax.get_title() == "R2.1" and ax.get_legend() is not None
     fig, axes = plt.subplots(1, 2, subplot_kw=dict(projection="3d"))
     assert plot_pbc_graph_3d(emb, backend="matplotlib", ax=axes[1], site_values=np.arange(16), view=(90, 0)) is axes[1]
     assert len(fig.axes) == 3  # with the colorbar
+
+
+def test_matplotlib_axes_with_colors():
+    emb = _embedding()
+    n_edges = len(emb.edges)
+    ax = plot_pbc_graph_3d(emb, backend="matplotlib", site_colors="tab:green",
+                           edge_values=np.arange(n_edges, dtype=float), tiles=False)
+    lines = [c for c in ax.collections if isinstance(c, Line3DCollection)]
+    dots = [c for c in ax.collections if isinstance(c, Path3DCollection)]
+    from matplotlib.colors import to_rgba
+    assert len(set(map(tuple, lines[0].get_color().round(6)))) > 5  # many values, many colours
+    assert np.allclose(dots[0].get_facecolor()[:, :3], to_rgba("tab:green")[:3])
+    assert len(ax.figure.axes) == 2  # the colour bar of the edge values
+    ax = plot_pbc_graph_3d(emb, backend="matplotlib", site_colors=["tab:red", "tab:blue"] * 8,
+                           edge_colors="tab:purple")
+    surfaces = [c for c in ax.collections if isinstance(c, Poly3DCollection)]
+    lines = [c for c in ax.collections if isinstance(c, Line3DCollection)]
+    assert np.allclose(lines[0].get_color()[:, :3], to_rgba("tab:purple")[:3])
+    face = surfaces[0].get_facecolor()[:, :3]  # in the order of depth, once drawn
+    shade = face / face.max(axis=1, keepdims=True)  # the shading scales each colour, keeping its hue
+    red, blue = np.array(to_rgba("tab:red")[:3]), np.array(to_rgba("tab:blue")[:3])
+    is_red = np.abs(shade - red / red.max()).max(axis=1) < 1e-6
+    is_blue = np.abs(shade - blue / blue.max()).max(axis=1) < 1e-6
+    assert (is_red | is_blue).all() and is_red.sum() == (emb.site % 2 == 0).sum()
+
+
+def test_title_lines():
+    """Lines of a title: plotly sets those after the first smaller, below it, and makes room for them."""
+    emb = _embedding()
+    fig = plot_pbc_graph_3d(emb, title="one\ntwo\nthree")
+    assert fig.layout.title.text == ("one<br><span style='font-size:13px'>two</span>"
+                                     "<br><span style='font-size:13px'>three</span>")
+    assert fig.layout.margin.t == 90 and plot_pbc_graph_3d(emb, title="one").layout.margin.t == 50
+    ax = plot_pbc_graph_3d(emb, backend="matplotlib", title="one\ntwo")
+    assert ax.get_title() == "one\ntwo"
 
 
 def test_plot_a_lattice():
@@ -135,6 +214,14 @@ def test_plot_rejects(monkeypatch):
         plot_pbc_graph_3d(emb, site_values=np.zeros(15))
     with pytest.raises(ValueError, match="must be finite"):
         plot_pbc_graph_3d(emb, site_values=np.full(16, np.nan))
+    with pytest.raises(ValueError, match="edge_values needs one value for each of the 24 edges"):
+        plot_pbc_graph_3d(emb, edge_values=np.zeros(16))
+    with pytest.raises(ValueError, match="give site_values or site_colors, not both"):
+        plot_pbc_graph_3d(emb, site_values=np.zeros(16), site_colors="red")
+    with pytest.raises(ValueError, match="give edge_values or edge_colors, not both"):
+        plot_pbc_graph_3d(emb, edge_values=np.zeros(24), edge_colors="red")
+    with pytest.raises(ValueError, match="edge_colors needs one colour"):
+        plot_pbc_graph_3d(emb, edge_colors=["red"] * 3)
     with pytest.raises(ValueError, match="simple lattices only"):
         plot_pbc_graph_3d(HyperbolicPBCGraph(4, 8, "R2.3"), backend="matplotlib")
     monkeypatch.setitem(sys.modules, "plotly", None)
@@ -183,8 +270,25 @@ def test_example_script(tmp_path, capsys):
     assert "R3.1*" in capsys.readouterr().out
     fig = example.main(["3", "8", "R2.1", "--eigenvector", "1", "--meridians", "--out", str(tmp_path / "a.html")])
     assert (tmp_path / "a.html").stat().st_size > 1e6 and "eigenvector 1" in fig.layout.title.text
+    assert fig.layout.title.text.startswith("{3,8} lattice R2.1: 16 sites (3-gons, 8 at every vertex)")
+    assert 'HyperbolicPBCGraph(3, 8, "R2.1"): the regular map R2.1 {3,8}' in fig.layout.title.text
     ax = example.main(["3", "8", "R2.1", "--no-tiles", "--out", str(tmp_path / "a.png"),
                        "--net", str(tmp_path / "net.png")])
     assert (tmp_path / "a.png").exists() and (tmp_path / "net.png").exists() and ax.name == "3d"
-    eigenvalue, mode = example.laplacian_mode(HyperbolicPBCGraph(3, 8, "R2.1").get_nbrs_list(), 0)
+    fig = example.main(["3", "8", "R2.1", "--eigenvector", "3", "--edge-energy", "--relax", "0", "--flare", "0",
+                        "--out", str(tmp_path / "b.html")])
+    edges = next(t for t in fig.data if t.name == "edges")
+    assert edges.line.showscale and "edges: (v_c - v_d)^2" in fig.layout.title.text
+    ax = example.main(["7", "3", "R3.1*", "--colouring", "--rows", "2", "--out", str(tmp_path / "c.png")])
+    assert ax.get_title().split("\n") == [
+        "{7,3} lattice R3.1*: 24 sites (7-gons, 3 at every vertex) on a surface of genus 3",
+        'HyperbolicPBCGraph(7, 3, "R3.1*"): the dual of the regular map R3.1 {3,7} in Conder\'s census',
+        f"sites: a colouring with {example.colouring(HyperbolicPBCGraph(7, 3, 'R3.1*').get_nbrs_list())[1]} colours, "
+        f"neighbours differ"]
+    with pytest.raises(SystemExit):
+        example.main(["3", "8", "R2.1", "--edge-energy"])
+    nbrs = HyperbolicPBCGraph(3, 8, "R2.1").get_nbrs_list()
+    eigenvalue, mode = example.laplacian_mode(nbrs, 0)
     assert abs(eigenvalue) < 1e-9 and np.allclose(mode, mode[0])
+    colour, count = example.colouring(nbrs)
+    assert all(colour[c] != colour[d] for c in range(len(nbrs)) for d in nbrs[c]) and count == max(colour) + 1
