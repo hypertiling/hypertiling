@@ -2463,8 +2463,12 @@ class Tube(NamedTuple):
     def points(self, ring, phi):
         """The points at the angles phi on the cross-sections at the rings (indices into s), broadcast together."""
         ring, phi = np.broadcast_arrays(np.asarray(ring, dtype=np.int64), np.asarray(phi, dtype=float))
-        return self.axis[ring] + self.radius * (np.cos(phi)[..., None] * self.normal[ring]
-                                                + np.sin(phi)[..., None] * _NORTH)
+        return self.axis[ring] + self.radius * self.normals(ring, phi)
+
+    def normals(self, ring, phi):
+        """The unit normals of the tube, pointing away from its axis, at the same points as :meth:`points`."""
+        ring, phi = np.broadcast_arrays(np.asarray(ring, dtype=np.int64), np.asarray(phi, dtype=float))
+        return np.cos(phi)[..., None] * self.normal[ring] + np.sin(phi)[..., None] * _NORTH
 
 
 def _least_twist(phi_a, phi_b):
@@ -2594,13 +2598,21 @@ class SurfaceEmbedding(NamedTuple):
         puts the points that its triangles give within about 1e-10 of each other.)
         Where it crosses a meridian, it runs over the handle along the line of the vertex where it crosses, with a
         point on every ring.
+    normals : list of ndarray of float64
+        For every curve, the outward unit normal of the surface at each of its points, of the same shape as the curve:
+        the point itself on the sphere, away from the axis on a tube.  Where a curve passes from the sphere onto a tube,
+        on the rim of a hole, the surface has an edge; there it is the unit vector halfway between the normals of the
+        sphere and of the tube.  A curve moved a little along its normals stays off the surface, for drawing.
     vertices : ndarray of float64, shape (V, 3)
-        The vertices of a triangle mesh of the surface: the points of the reference surface, then a grid on every
-        tube, ring by ring.
+        The vertices of a triangle mesh of the surface: the points of the reference surface, the midpoints added where
+        its triangles are split (see triangles), then a grid on every tube, ring by ring.
     triangles : ndarray of int64, shape (T, 3)
-        Its triangles, all counterclockwise as seen from outside.  On the sphere, they are those of the reference
-        surface, closed along the chain; on a tube, they join its rings.  The first and last rings lie on the polygons
-        that the reference surface has on the circles of the holes, so the tubes close the holes without a gap.
+        Its triangles, all counterclockwise as seen from outside: first those on the sphere, then those of the tubes.
+        On the sphere, they are those of the reference surface, closed along the chain, except where the edge of a
+        tile crosses one: that one is split in four at the midpoints of its sides, and so on (see ``tile_splits`` of
+        :func:`embed`), which keeps it flat.  On a tube, they join its rings.  The first and last rings lie on the
+        polygons that the reference surface has on the circles of the holes, so the tubes close the holes without a
+        gap.
     site : ndarray of int64, shape (T,)
         The site whose tile every triangle lies in (at its centroid; on a tube, the tile next to the meridian on the
         side of A_k for the first half of the tube and on the side of B_k for the second half).
@@ -2613,6 +2625,7 @@ class SurfaceEmbedding(NamedTuple):
     sites: np.ndarray
     edges: np.ndarray
     curves: list
+    normals: list
     vertices: np.ndarray
     triangles: np.ndarray
     site: np.ndarray
@@ -2727,7 +2740,8 @@ def _segment_images(part, start, stop, samples):
 
 
 def _edge_curves(part, tubes, rotation, samples, sites):
-    """The edges of the lattice as curves in space, see SurfaceEmbedding.curves."""
+    """The edges of the lattice as curves in space, and the normals of the surface along them, see
+    SurfaceEmbedding.curves and SurfaceEmbedding.normals."""
     net_, mesh = part.net, part.net.mesh
     path, steps = mesh.polylines, mesh.polyline_edges
     n_edges, m = steps.shape
@@ -2743,14 +2757,17 @@ def _edge_curves(part, tubes, rotation, samples, sites):
     slot = np.full(len(mesh.kind), -1, dtype=np.int64)  # where every vertex of a meridian is in its tube
     for tube in tubes:
         slot[tube.vertices] = np.arange(len(tube.vertices))
-    curves = []
+    curves, normals = [], []
     for e in range(n_edges):
-        pieces, fixed = [sites[path[e, 0]][None]], [True]  # the sites, the holes and the tubes stay; see below
+        pieces, ups, fixed = [], [], []  # the sites, the holes and the tubes stay; see below
 
-        def add(xyz, stays):
+        def add(xyz, stays, up=None):
+            """Points of the curve; on the sphere (up None) the normal is the point itself."""
             pieces.append(xyz)
+            ups.append(xyz / np.linalg.norm(xyz, axis=1, keepdims=True) if up is None else up)
             fixed.extend([stays] * len(xyz))
 
+        add(sites[path[e, 0]][None], True)
         for i in range(m - 1):
             add(points[starts[e, i]:stops[e, i]], False)
             h = part.hole[w[e, i]]
@@ -2761,19 +2778,25 @@ def _edge_curves(part, tubes, rotation, samples, sites):
                 raise RuntimeError("[hypertiling] Error: internal error: an edge of the lattice does not cross a "
                                    "meridian from one of its holes to the other.")
             tube = tubes[h // 2]
-            j, ring = slot[path[e, i + 1]], np.arange(1, len(tube.s) - 1)
-            over = tube.points(ring, tube.angle[j] + tube.s[ring] * tube.twist[j])
-            add(np.concatenate([part.xyz[w[e, i]][None], over if h % 2 == 0 else over[::-1],
-                                part.xyz[u[e, i + 1]][None]]), True)
+            j, ring = slot[path[e, i + 1]], np.arange(len(tube.s))
+            phi = tube.angle[j] + tube.s * tube.twist[j]
+            over, up = tube.points(ring[1:-1], phi[1:-1]), tube.normals(ring, phi)
+            if h % 2:  # from B_k to A_k
+                over, up = over[::-1], up[::-1]
+            rims = part.xyz[[w[e, i], u[e, i + 1]]]  # on the hole it comes from and on the one it goes to
+            rim_up = rims + up[[0, -1]]  # halfway between the normals of the sphere and of the tube
+            rim_up /= np.linalg.norm(rim_up, axis=1, keepdims=True)
+            add(np.concatenate([rims[:1], over, rims[1:]]), True, np.concatenate([rim_up[:1], up[1:-1], rim_up[1:]]))
         add(points[starts[e, m - 1]:stops[e, m - 1]], False)
         add(sites[path[e, -1]][None], True)
-        curve, fixed = np.concatenate(pieces), np.array(fixed)
+        curve, up, fixed = np.concatenate(pieces), np.concatenate(ups), np.array(fixed)
         # Locating points near a corner of the reference surface rounds them by up to about 1e-10, so the points that
         # several triangles there give can lie within that of each other, in no clear order: drop those.
         close = np.linalg.norm(np.diff(curve, axis=0), axis=1) < _TINY
         keep = fixed | ~(np.append(False, close) | (np.append(close, False) & np.append(fixed[1:], False)))
         curves.append(curve[keep])
-    return curves
+        normals.append(up[keep])
+    return curves, normals
 
 
 def _on_polygon(reference, hole, corners, theta):
@@ -2789,12 +2812,80 @@ def _on_polygon(reference, hole, corners, theta):
     return center + out[:, None] * (np.cos(theta)[:, None] * east + np.sin(theta)[:, None] * _NORTH)
 
 
-def _surface(part, tubes, rotation, around):
+_FINE_TILES = 0.01  # triangles of the sphere this small (longest side) are not split for sharper tiles: 2-3 pixels
+
+
+def _sharp_tiles(part, splits):
+    """The sphere part of the surface: points, triangles, the site of every triangle and the triangle of the reference
+    surface that it lies in.
+
+    The triangles are those of the reference surface, closed along the chain.  A triangle gets the site of the tile at
+    its centroid (located in the disk map of the net).  Where the edge of a tile crosses a triangle, the triangle is
+    split in four at the midpoints of its sides, and so on, up to splits times, so that the tiles get sharp edges.  The
+    splits are flat: the new points lie on the sides of the triangles in space, which the reference surface maps
+    linearly onto its triangles in the disk, so a split triangle meets an unsplit neighbour without a gap.
+
+    A triangle counts as crossed if the sites at the centroids of the four triangles it splits into and at three points
+    near its corners are not all the same, or (before the first split) if a neighbour has another site at its centroid.
+    Without the points near the corners, edges that cut off a corner go unseen, and the area in the wrong tile stops
+    halving with every split.  Triangles whose longest side is at most _FINE_TILES are not split: where many small
+    tiles crowd together (next to the holes, at high genus), splitting all of them would multiply the triangles many
+    times over (R9.2: 18k -> 334k at 3 splits, 185k with the limit) for edges a few pixels sharper.
+    """
+    net_, mesh, ref = part.net, part.net.mesh, part.reference
+    locator = _Locator(part.xy, net_.triangles)
+
+    def sites(xy):
+        found, _ = locator(xy.reshape(-1, 2))
+        return mesh.site[found].reshape(xy.shape[:-1])
+
+    points, tri, xy = ref.points, ref.origin[ref.triangles], ref.xy[ref.triangles]
+    parent = np.arange(len(tri))
+    kept_tri, kept_site, kept_parent = [], [], []
+    for level in range(splits):
+        a, b, c = xy[:, 0], xy[:, 1], xy[:, 2]
+        m0, m1, m2 = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        children = np.stack([np.stack(corners, axis=1) for corners in ((a, m0, m2), (m0, b, m1), (m2, m1, c),
+                                                                       (m0, m1, m2))], axis=1)  # (T, 4, 3, 2)
+        near = np.stack([0.9 * a + 0.05 * (b + c), 0.9 * b + 0.05 * (c + a), 0.9 * c + 0.05 * (a + b)], axis=1)
+        sample = sites(np.concatenate([children.mean(axis=2), near], axis=1))  # child 3's centroid is the triangle's
+        crossed = (sample != sample[:, 3:4]).any(axis=1)
+        corner = points[tri]
+        size = np.linalg.norm(corner - np.roll(corner, -1, axis=1), axis=2).max(axis=1)
+        if level == 0:
+            edges = np.sort(np.stack([tri, np.roll(tri, -1, axis=1)], axis=2).reshape(-1, 2), axis=1)
+            _, edge = np.unique(edges, axis=0, return_inverse=True)
+            order = np.argsort(edge.ravel(), kind="stable")
+            owner, edge = order // 3, edge.ravel()[order]
+            twin = edge[1:] == edge[:-1]  # the two triangles at an edge (one at the rim of a hole)
+            x, y = owner[:-1][twin], owner[1:][twin]
+            other = sample[x, 3] != sample[y, 3]
+            crossed[x[other]] = crossed[y[other]] = True
+        crossed &= size > _FINE_TILES
+        kept_tri.append(tri[~crossed])
+        kept_site.append(sample[~crossed, 3])
+        kept_parent.append(parent[~crossed])
+        tri, children, parent = tri[crossed], children[crossed], np.repeat(parent[crossed], 4)
+        sides = np.sort(np.stack([tri, np.roll(tri, -1, axis=1)], axis=2), axis=2)  # side i joins corners i and i + 1
+        pairs, middle = np.unique(sides.reshape(-1, 2), axis=0, return_inverse=True)
+        middle = len(points) + middle.reshape(-1, 3)
+        points = np.concatenate([points, (points[pairs[:, 0]] + points[pairs[:, 1]]) / 2])
+        (a, b, c), (m0, m1, m2) = tri.T, middle.T
+        tri = np.stack([np.stack(corners, axis=1) for corners in ((a, m0, m2), (m0, b, m1), (m2, m1, c),
+                                                                  (m0, m1, m2))], axis=1).reshape(-1, 3)
+        xy = children.reshape(-1, 3, 2)
+    kept_tri.append(tri)
+    kept_site.append(sites(xy.mean(axis=1)))
+    kept_parent.append(parent)
+    return points, np.concatenate(kept_tri), np.concatenate(kept_site), np.concatenate(kept_parent)
+
+
+def _surface(part, tubes, rotation, around, splits):
     """The triangle mesh of the surface and the site of every triangle, see SurfaceEmbedding."""
     net_, mesh, ref = part.net, part.net.mesh, part.reference
-    found, _ = _locate(part.xy, net_.triangles, ref.xy[ref.triangles].mean(axis=1))
-    vertices, triangles, site = [ref.points], [ref.origin[ref.triangles]], [mesh.site[found]]
-    count = len(ref.points)
+    points, sphere, tiles, _ = _sharp_tiles(part, splits)
+    vertices, triangles, site = [points], [sphere], [tiles]
+    count = len(points)
     for tube in tubes:
         k = tube.index
         corners = []  # the angles of the points of the reference surface on the circles of A_k and B_k
@@ -2853,7 +2944,7 @@ def _meridian_curve(tube, around):
 
 
 def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, longitudes=None, spacing=None,
-          height=None, samples=4, rings=32, around=48):
+          height=None, samples=4, rings=32, around=48, tile_splits=3):
     """Draw a lattice of genus g >= 1 on its surface in space: a sphere with g handles.
 
     The surface is cut open into a net (:func:`net`), the net is drawn on the unit sphere with 2g holes on the equator
@@ -2887,6 +2978,10 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
         How many pieces the tubes get along their axes, and the edges along a tube.
     around : int, default 48
         How many pieces at least the tubes get around, and the meridians.
+    tile_splits : int, default 3
+        How often a triangle of the sphere that the edge of a tile crosses is split in four, so that the tiles get
+        sharp edges (0 for the triangles of the reference surface as they are).  Every split adds about twice as many
+        triangles along the edges of the tiles.
 
     Returns
     -------
@@ -2909,7 +3004,7 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
     (2, 2, (16, 3), 24)
     """
     samples, rings = _at_least(samples, 2, "samples"), _at_least(rings, 2, "rings")
-    around = _at_least(around, 3, "around")
+    around, tile_splits = _at_least(around, 3, "around"), _at_least(tile_splits, 0, "tile_splits")
     if height is not None and not (isinstance(height, (int, float, np.floating)) and height > 0):
         raise ValueError("[hypertiling] Error: height must be a number > 0.")
     if isinstance(lattice, SpherePart):
@@ -2940,8 +3035,8 @@ def embed(lattice, *, refine=2, max_refine=2, roots=8, seed=0, radius=None, long
     rotation = _rotation(mesh)
     n_sites = int(np.count_nonzero(mesh.kind == SITE))
     sites = part.xyz[np.searchsorted(part.net.origin, np.arange(n_sites))]
-    curves = _edge_curves(part, tubes, rotation, samples, sites)
-    vertices, triangles, site = _surface(part, tubes, rotation, around)
+    curves, normals = _edge_curves(part, tubes, rotation, samples, sites)
+    vertices, triangles, site = _surface(part, tubes, rotation, around, tile_splits)
     meridians = [_meridian_curve(tube, around) for tube in tubes]
-    return SurfaceEmbedding(part, tubes, sites, mesh.polylines[:, [0, -1]].copy(), curves, vertices, triangles, site,
-                            meridians)
+    return SurfaceEmbedding(part, tubes, sites, mesh.polylines[:, [0, -1]].copy(), curves, normals, vertices,
+                            triangles, site, meridians)

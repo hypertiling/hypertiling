@@ -1044,22 +1044,6 @@ def test_corner_angles_add_up():
         np.testing.assert_allclose(np.sort(angles[0]), np.sort([np.pi / p, np.pi / 2, np.pi / q]), atol=1e-9)
 
 
-def test_plot_net():
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from hypertiling.graphics.pbc3d import plot_net
-
-    net = _net("R2.1")
-    ax = plot_net(net)
-    assert len(ax.lines) == len(net.labels) and len(ax.texts) == 4 * net.genus - 2
-    n = len(_lattice("R2.1").nbrs)
-    plot_net(net, site_values=np.arange(n), labels=False)
-    with pytest.raises(ValueError, match="one value for each of the 16 sites"):
-        plot_net(net, site_values=np.arange(3))
-    plt.close("all")
-
-
 # Simple lattices of genus <= 10 whose handles do not fit even at refine 4: few, large sites.  R10.16 fits at
 # refine 5; the others stop at the same number of handles however fine the mesh, so the greedy order is to blame.
 NETS_TOO_COARSE = {"R9.17", "R10.13", "R10.14", "R10.16"}
@@ -1573,6 +1557,13 @@ def _tube_problems(emb, k):
     return problems
 
 
+def _flat_area(points, triangles, total=True):
+    """The areas of flat triangles in space, or their sum."""
+    a, b, c = (points[triangles[:, i]] for i in range(3))
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
+    return area.sum() if total else area
+
+
 def _embedding_problems(emb, lattice):
     """What is wrong with an embedding in space, as a list."""
     part, problems = emb.part, []
@@ -1607,7 +1598,8 @@ def _embedding_problems(emb, lattice):
             problems.append(f"the curve of edge {e} does not run between its sites")
 
     # Over the handles: the curve of every edge leaves the sphere once for every meridian it crosses, and runs along the
-    # line of the vertex where it crosses on the tube, from the hole on the side it comes from
+    # line of the vertex where it crosses on the tube, from the hole on the side it comes from.  The normals: the point
+    # itself on the sphere, away from the axis on the tube, and halfway between the two on the rims of the holes.
     slot = {x: (t.index, j) for t in emb.tubes for j, x in enumerate(t.vertices.tolist())}
     on_sphere = []
     for e, curve in enumerate(emb.curves):
@@ -1618,13 +1610,23 @@ def _embedding_problems(emb, lattice):
         if len(runs) != len(crossed):
             problems.append(f"edge {e} leaves the sphere {len(runs)} times but crosses {len(crossed)} meridians")
             continue
+        normals = curve / np.linalg.norm(curve, axis=1, keepdims=True)
         for (lo, hi), (k, j) in zip(runs.tolist(), crossed):
             t = emb.tubes[k]
-            line = t.points(np.arange(len(t.s)), t.angle[j] + t.s * t.twist[j])
+            ring = np.arange(len(t.s))
+            line = t.points(ring, t.angle[j] + t.s * t.twist[j])
             got = curve[lo - 1:hi + 1]
-            if not (len(got) == len(line) and (np.allclose(got, line, atol=1e-12)
-                                               or np.allclose(got, line[::-1], atol=1e-12))):
+            if len(got) == len(line) and np.allclose(got, line[::-1], atol=1e-12):
+                ring = ring[::-1]  # from B_k to A_k
+            if not (len(got) == len(line) and np.allclose(got, line[ring], atol=1e-12)):
                 problems.append(f"edge {e} does not run over handle {k} along the line of its crossing")
+                continue
+            up = (got - t.axis[ring]) / t.radius  # away from the axis, in the cross-section (see _tube_problems)
+            rims = got[[0, -1]] + up[[0, -1]]
+            up[[0, -1]] = rims / np.linalg.norm(rims, axis=1, keepdims=True)
+            normals[lo - 1:hi + 1] = up
+        if emb.normals[e].shape != curve.shape or not np.allclose(emb.normals[e], normals, atol=1e-12):
+            problems.append(f"the normals along edge {e} are not those of the surface")
 
     # On the sphere, the curves keep out of the polygons of the reference surface on the holes, and do not cross
     center, east, north = _hole_frames(ref.longitudes)
@@ -1657,11 +1659,14 @@ def _embedding_problems(emb, lattice):
     if wrong:
         problems.append(f"the curves leave {wrong} of the {n} sites in the wrong order")
 
-    # The surface: triangles outwards, the sphere part on the sphere, every tube closing its holes
+    # The surface: the reference surface (its triangles split, flat) and then the tubes, triangles outwards, every tube
+    # closing its holes.  A triangle of a tube joins two rings, one of them out of the sphere.
     v, tri = emb.vertices, emb.triangles
-    n_sphere = len(ref.triangles)
-    if len(emb.site) != len(tri) or not np.array_equal(v[:len(ref.points)], ref.points) or not np.array_equal(
-            tri[:n_sphere], ref.origin[ref.triangles]):
+    on_sphere = (np.linalg.norm(v[tri], axis=2) <= 1 + 1e-12).all(axis=1)
+    n_sphere = np.count_nonzero(on_sphere)
+    if len(emb.site) != len(tri) or not np.array_equal(v[:len(ref.points)], ref.points) or not on_sphere[
+            :n_sphere].all() or not np.isclose(_flat_area(v, tri[:n_sphere]),
+                                               _flat_area(ref.points, ref.origin[ref.triangles]), rtol=1e-12):
         problems.append("the surface does not start with the reference surface")
     a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
     outward = np.cross(b - a, c - a)
@@ -1714,6 +1719,49 @@ def test_embed_of_a_lattice_and_of_a_pbc_graph():
     assert _embedding_problems(surface.embed(_net("R2.1"), samples=2, rings=2, around=3), _lattice("R2.1")) == []
 
 
+def _in_plane(points, corners):
+    """Coordinates (u, v) of points (..., 3) in the planes of triangles (3, 3), with p ~ a + u (b - a) + v (c - a)."""
+    e1, e2, d = corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0], points - corners[:, None, 0]
+    g11, g12, g22 = (np.einsum("td,td->t", x, y)[:, None] for x, y in ((e1, e1), (e1, e2), (e2, e2)))
+    r1, r2 = np.einsum("tsd,td->ts", d, e1), np.einsum("tsd,td->ts", d, e2)
+    det = g11 * g22 - g12 ** 2
+    return (g22 * r1 - g12 * r2) / det, (g11 * r2 - g12 * r1) / det
+
+
+def test_sharp_tiles():
+    """The triangles of the sphere lie in the triangles of the reference surface and fill them, and splitting them
+    where the edge of a tile crosses gives each its tile more and more accurately: the area that is drawn in the wrong
+    tile (as random points in the triangles show) about halves with every split."""
+    part = _sphere_part("R3.1*")
+    ref, net = part.reference, part.net
+    points, tri, site, parent = surface._sharp_tiles(part, 0)
+    assert np.array_equal(points, ref.points) and np.array_equal(tri, ref.origin[ref.triangles])
+    assert np.array_equal(parent, np.arange(len(tri)))
+    rng = np.random.default_rng(7)
+    wrong = []
+    for splits in (0, 1, 3):
+        points, tri, site, parent = surface._sharp_tiles(part, splits)
+        assert len(tri) == len(site) == len(parent) and np.array_equal(points[:len(ref.points)], ref.points)
+        corners = points[ref.origin[ref.triangles[parent]]]
+        u, v = _in_plane(points[tri], corners)
+        assert min(u.min(), v.min(), (1 - u - v).min()) > -1e-12
+        assert np.allclose(corners[:, None, 0] + u[..., None] * (corners[:, None, 1] - corners[:, None, 0])
+                           + v[..., None] * (corners[:, None, 2] - corners[:, None, 0]), points[tri], atol=1e-14)
+        area = _flat_area(points, tri, total=False)
+        np.testing.assert_allclose(np.bincount(parent, weights=area, minlength=len(ref.triangles)),
+                                   _flat_area(ref.points, ref.origin[ref.triangles], total=False), rtol=1e-9)
+        # random points in every triangle, through the parent's coordinates into the disk, where the net has the tiles
+        weights = rng.dirichlet(np.ones(3), size=(len(tri), 6))
+        u, v = _in_plane(np.einsum("tsk,tkd->tsd", weights, points[tri]), corners)
+        xy = ref.xy[ref.triangles[parent]]
+        disk = xy[:, None, 0] + u[..., None] * (xy[:, None, 1] - xy[:, None, 0]) + v[..., None] * (
+            xy[:, None, 2] - xy[:, None, 0])
+        found, _ = surface._locate(part.xy, net.triangles, disk.reshape(-1, 2))
+        true = net.mesh.site[found].reshape(len(tri), 6)
+        wrong.append(((true != site[:, None]).mean(axis=1) * area).sum() / area.sum())
+    assert 0.03 < wrong[0] and wrong[1] < 0.6 * wrong[0] and wrong[2] < 0.15 * wrong[0]
+
+
 def test_embed_rejects():
     with pytest.raises(ValueError, match="simple lattices only, but in this one two sites share more than one edge"):
         surface.embed(_lattice("R2.3"))
@@ -1725,6 +1773,7 @@ def test_embed_rejects():
     for keyword, value, message in [("samples", 1, "samples must be an integer >= 2"),
                                     ("rings", 1, "rings must be an integer >= 2"),
                                     ("around", 2, "around must be an integer >= 3"),
+                                    ("tile_splits", -1, "tile_splits must be an integer >= 0"),
                                     ("height", 0, "height must be a number > 0"),
                                     ("height", "1", "height must be a number > 0")]:
         with pytest.raises(ValueError, match=message):
@@ -1803,3 +1852,8 @@ def test_embedding_checks_notice_problems():
     crossed = emb._replace(curves=emb.curves[:-1] + [np.concatenate([emb.curves[-1][:1], emb.curves[0][3:-3][::7],
                                                                      emb.curves[-1][-1:]])])
     assert any("cross on the sphere" in problem for problem in _embedding_problems(crossed, lattice))
+    inward = emb._replace(normals=[-up for up in emb.normals])
+    assert len(_embedding_problems(inward, lattice)) == len(emb.curves)
+    over = next(e for e, curve in enumerate(emb.curves) if (np.abs(np.linalg.norm(curve, axis=1) - 1) > 1e-12).any())
+    sphere_only = emb._replace(normals=emb.normals[:over] + [emb.curves[over]] + emb.normals[over + 1:])
+    assert _embedding_problems(sphere_only, lattice) == [f"the normals along edge {over} are not those of the surface"]

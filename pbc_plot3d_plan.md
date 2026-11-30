@@ -1,10 +1,10 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: milestones 0–5 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+Status: milestones 0–6 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
 `homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `sphere_part`,
-`embed` with `Tube` and `SurfaceEmbedding`; `plot_net` in `src/hypertiling/graphics/pbc3d.py`; tests in
-`tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to
-about 10.
+`embed` with `Tube` and `SurfaceEmbedding`; `plot_net` and `plot_pbc_graph_3d` in `src/hypertiling/graphics/pbc3d.py`;
+the script `examples/pbc_plot3d.py`; tests in `tests/test_pbc_surface.py` and `tests/test_pbc3d.py`). The rest
+(milestone 7) is plan. Scope: simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
 
 ## 1. What `hypertiling.pbc` already provides
 
@@ -357,8 +357,8 @@ As built (milestone 5):
   checked with the final code, one lattice per process. `embed` takes 0.5–3 s (3 s for R10.1\*, 83k vertices). The net
   dominates, up to 40 s at refine 4. A whole run, from net to checks, peaks at 510 MB (R10.1\*). Relaxed chains twist
   their handles by up to 3.12 (R10.3).
-* Not yet (milestone 6/7): the curves are not lifted off the surface for rendering, and a tube meets the sphere along a
-  crease (a flare that leaves the sphere tangentially would hide it).
+* Not yet (milestone 7): a tube meets the sphere along a crease (a flare that leaves the sphere tangentially would hide
+  it). The curves are lifted off the surface for rendering since milestone 6 (§4.8).
 
 ### 4.8 Rendering
 
@@ -372,6 +372,74 @@ As built (milestone 5):
 * By-product: `plot_net` draws D in the unit disk with colour-coded boundary segments, a 2D net of the
   cut-open surface.
 
+As built (milestone 6):
+
+* `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, backend="plotly", cmap=None, title=None,
+  view=(35, -60), ax=None)` returns a plotly `Figure` or a matplotlib 3D axes. `emb` may also be a lattice, which is
+  embedded with the defaults. `view` is (elevation, azimuth) as in matplotlib's `view_init`, for both backends.
+* **Lifting.** `SurfaceEmbedding.normals` gives the outward unit normal at every point of every curve: the point itself
+  on the sphere, `Tube.normals` (new; `Tube.points` = axis + radius × normals) on a tube, and on the rim of a hole,
+  where the surface has an edge, the unit bisector of the two. Curves are drawn 0.004 above the surface. That is well
+  above the sag of the longest piece (0.073 long, 7e-4) and of the flat triangles below the sphere (about 1e-3), and
+  under 5% of the thinnest tube (0.08 at g = 10). Sites are drawn 0.012 above it: plotly draws a marker as a disk at
+  the depth of its centre, and at 0.004 the slope of the sphere cut off its lower half.
+* **Sharp tiles** (`embed(..., tile_splits=3)`, `_sharp_tiles`). In the first pictures the tiles were jagged at the
+  size of D_ref's triangles, because each triangle takes the tile at its centroid (5.5% of the area of R3.1\* was in
+  the wrong tile). Now a triangle that the edge of a tile crosses is split in four, again and again. A triangle counts
+  as crossed if the sites at the centroids of its four children and at three points near its corners differ, or, before
+  the first split, if a neighbour has another site. The splits are flat: the midpoints of the chords in space are the
+  images of the midpoints in the disk (the map is linear on each triangle of D_ref), so a split triangle meets an
+  unsplit neighbour without a crack. The area in the wrong tile halves with every split: R3.1\* 5.5 → 2.7 → 1.4 →
+  0.7%, R4.2 9.2 → 1.2% and R2.1 4.9 → 0.6% at 3. Without the samples near the corners it stalled at 0.7% (corner cuts
+  were missed). Cost at 3 splits: R2.1 12k → 35k triangles, R3.1\* 23k → 55k, R4.2 28k → 91k, and +0.1–0.3 s.
+  `tile_splits=0` gives the old surface. At high genus many small tiles crowd next to the holes, and splitting every
+  crossed triangle there multiplied the sphere's triangles about twentyfold (R9.2: 18k → 334k; up to 674k triangles in
+  all for R10.5, 782 MB for R10.1). Triangles whose longest side is at most 0.01 (2–3 pixels at the default framing)
+  are no longer split. That changes nothing for R2.1–R4.2, whose reference triangles are all larger, but halves the
+  totals at genus 9–10 (R9.2 420k → 272k, R10.5 674k → 327k). R9.2 then has 3% of its area in the wrong tile, against
+  2.3% without the limit and 13.5% without splits.
+* **plotly.** `Mesh3d` with smooth shading and a soft light from above. The tiles use a stepped intensity scale over
+  six grays, one int8 per triangle instead of a colour string. Site values are a cell intensity. All edges form one
+  `Scatter3d` with NaN gaps and hover text "edge e: sites c and d", the sites are markers with hover text, and the
+  meridians are rings in `HANDLE_COLORS`, listed in the legend. The camera is perspective, at 1.3 × the view direction,
+  with the aspect ratio set to the extents (largest side 1). With `aspectmode="data"` plotly scales the box differently
+  for every shape, so a fixed eye distance clipped R2.1 and left R3.1\* small. Orthographic plotly ignores the eye
+  distance for zoom and shades darker. Vertices are float32 and triangles int32: the R4.2 page holds 3 MB of data,
+  plus 4.8 MB of plotly.js when it is inlined (`include_plotlyjs=True`, works offline).
+* **Colours.** The tile grays have wider steps than `plot_net`'s, because the shading mutes them. Site values of both
+  signs (eigenvectors, spins) get `DIVERGING`: blue below 0, red above, gray at 0, symmetric range, the two arms matched
+  in OKLab lightness (0.82, 0.73, 0.59, 0.47, 0.37). Values of one sign get `SEQUENTIAL` blue, light to dark. `cmap`
+  (any matplotlib colormap) replaces both.
+* **matplotlib.** One `Poly3DCollection` for the whole surface, shaded by a light above and left of the eye. Its own
+  depth sort is enough for one closed surface. But mplot3d sorts artists, not pixels, so lines and sites would show
+  through the surface. `_visible` is an orthographic z-buffer instead: triangles are binned into a 256 × 256 grid by
+  their bounding boxes, every point is tested against the triangles of its cell, and pieces and sites that the surface
+  hides are left out. Orthographic projection, zoom 1.2. R4.2 (92k triangles) takes about 1 s.
+* **Example** `examples/pbc_plot3d.py p q [label] [--out x.html | x.png] [--eigenvector K] [--meridians] [--no-tiles]
+  [--view ELEV AZIM] [--net PATH] [--refine N] [--max-refine N] [--seed N]`. Without a label it prints the simple menu.
+  `.html` gives plotly, any other suffix matplotlib. `--eigenvector K` colours the sites by the K-th eigenvector of
+  `operators.degree − operators.adjacency`.
+* **First pictures** (R2.1, R3.1\*, R4.2; with an eigenvector and the meridians too). They are correct and readable, and
+  the spacing is as §4.6 predicted: large tiles on top of the sphere, edges crowded along the equator and fanning into
+  the tubes (R4.2: five sites at the mouth of one tube). The crease where a tube meets the sphere shows as a sharp
+  line, which is acceptable. At genus 7 (R7.1\*, 72 sites, 3.6 s at max_refine 4) the crowding dominates: most sites
+  sit along the equator and by the tubes, and dozens of edges run side by side across the sphere into one tube. The
+  picture is still correct but hard to read. So relaxation (milestone 7) comes first, before anything else makes
+  pictures beyond genus 4 or so useful.
+* **Sweep** (every simple lattice of genus ≤ 10, one per process, with the default parameters): all 76 that get a net
+  pass `_net_problems`, `_sphere_problems` and `_embedding_problems`, including the new checks of the normals and of the
+  split surface. The 4 of `NETS_TOO_COARSE` still get no net. With the size limit on splits, the largest surface has
+  367k triangles (R10.1\*), and a whole run peaks at 675 MB.
+* **Looking at plotly output without kaleido.** Headless Firefox's `--screenshot` captures no WebGL canvas. Instead,
+  drive Firefox with selenium and the snap's geckodriver (`/snap/bin/geckodriver`), call `Plotly.toImage` in the page,
+  and decode the data URL. The snap only reads files under `~/snap/firefox/common`.
+* **Tests** (`tests/test_pbc3d.py`; `test_plot_net` moved there): the traces and collections, the lifted points, the
+  hover data, neighbouring tiles in different shades, the value scales, the hidden-line test on a sphere and on one
+  triangle, the errors (also a missing plotly), and the example script end to end. `_embedding_problems` now also
+  checks the normals against the geometry (on a tube: the point minus the axis, over the radius), and that the sphere
+  part of the surface starts with the points of the reference surface and has its area. `test_sharp_tiles` checks that
+  the pieces lie in their parent triangles and fill them, and that the area in the wrong tile falls with the splits.
+
 ## 5. Code layout and API
 
 * `src/hypertiling/pbc/surface.py` (numpy/scipy, plus matplotlib's triangle finder): `flag_mesh`, `refine`,
@@ -380,17 +448,20 @@ As built (milestone 5):
   the lattice's). `embed` also accepts a `HyperbolicPBCGraph`, a mesh, a net or a sphere part.
 * `SurfaceEmbedding` (NamedTuple), as built: `part` (the sphere part; `part.net` the net with its disk coordinates and
   boundary labels), `tubes`, `sites (n,3)`, `edges (E,2)` with `curves` (one xyz array per lattice edge, numbered as
-  in `lattice.sides`), the surface as `vertices`, `triangles` and `site` (the tile of every triangle), `meridians`
-  (for overlays), and `genus`.
+  in `lattice.sides`) and `normals` (the outward normal at every point of every curve, milestone 6), the surface as
+  `vertices`, `triangles` and `site` (the tile of every triangle; split along the edges of the tiles by `tile_splits`),
+  `meridians` (for overlays), and `genus`.
 * `src/hypertiling/graphics/pbc3d.py` (moved there from `pbc/plot3d.py`, see `pbc_integration_plan.md`):
-  `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, backend="plotly")` and `plot_net(net)` (done).
-* `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`.
-* `pyproject.toml`: add an optional extra `plot3d = ["plotly"]`. Import plotly lazily, with a clear error
-  when it is missing.
+  `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, meridians=False, backend="plotly", cmap=None, title=None,
+  view=(35, -60), ax=None)` and `plot_net(net)` (done, see §4.8).
+* `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`
+  (done).
+* `pyproject.toml`: the optional extra `plot3d = ["plotly"]` (done). plotly is imported lazily, with an `ImportError`
+  that names the extra when it is missing.
 * Entry check: raise `ValueError` for multiplicity > 1 and for one-site lattices (the scope here). The
   pipeline would also handle multi-edges after refinement, so this restriction can be lifted later.
 
-## 6. Tests (`tests/test_pbc_surface.py`; slow sweep over all simple items of genus ≤ 10 marked `slow`)
+## 6. Tests (`tests/test_pbc_surface.py`, `tests/test_pbc3d.py` for the pictures; slow sweep over all simple items of genus ≤ 10 marked `slow`)
 
 * Fixtures: `coset_graph(4, 4, "(R * S^-1)^L")` square tori (g = 1), plus R2.1, R3.1\*, R3.1, R3.5 and R4.2,
   including at least one dual and one self-dual item.
@@ -408,16 +479,16 @@ As built (milestone 5):
 ## 7. Milestones
 
 0. Environment: done. `~/venvs/hyper-venv` has the editable install with numpy, scipy, networkx,
-   matplotlib and plotly 7.2.0. Still declare the `plot3d` extra (§5) for other users.
+   matplotlib and plotly 7.2.0. The `plot3d` extra (§5) is declared for other users.
 1. Flag mesh, refinement and polylines; tests on tori and menu items. Done.
 2. Tree–cotree and meridians. Done.
 3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net). Done, see "As built" in §4.4.
 4. Reference surface, Floater maps and composition → the sphere part with holes. Done, see "As built" in §4.5 and
    §4.6.
 5. Handles and the curves on them; the end-to-end rotation-system test. Done, see "As built" in §4.7.
-6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2).
+6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2). Done, see "As built" in §4.8.
 7. Polish: flip-checked tangential relaxation for even site spacing, several rows of holes for g > 8,
-   colour options.
+   colour options, a flare where a tube meets the sphere (§4.7).
 
 ## 8. Risks and fallbacks
 
