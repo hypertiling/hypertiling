@@ -21,7 +21,14 @@ The reference surfaces (spheres with 2g holes, cut open along a chain) are check
 the unit sphere outside the holes, their triangles face outwards and cover the sphere once, and every segment of the
 boundary runs evenly around its hole or along its path.  The sphere parts must put the boundary of the net where the
 reference surface has it, glue the copies of every vertex back together (except on the holes, without a twist), and
-keep the order of the edges around every site.  The sweeps over all simple lattices of genus up to 10 are marked slow.
+keep the order of the edges around every site.
+
+The embeddings in space are checked end to end: the tubes start and end on the circles of their holes, keep out of the
+sphere, off themselves and apart, and carry the meridian in its cyclic order at every ring; every edge runs between its
+sites and over the handle of every meridian it crosses on the line of its crossing; on the sphere the curves keep out
+of the holes and no two pieces of them cross (as arcs of great circles); and around every site the curves leave in the
+order of its neighbours, counterclockwise as seen from outside.  The sweeps over all simple lattices of genus up to 10
+are marked slow.
 """
 from collections import Counter, defaultdict
 from functools import lru_cache
@@ -924,8 +931,9 @@ def _net_problems(net):
             problems.append(f"path {j} does not run from meridian to meridian through the middle")
         if j % 2 == 0 and set(v[:-1]) != set(net.handles[holes[j, 0]].loop.vertices.tolist()):
             problems.append(f"path {j} is not the loop of its handle")
-        if j % 2 == 1 and j + 2 < len(paths) and v[-1] != paths[j + 2].vertices[0]:
-            problems.append(f"the chain does not cross meridian {holes[j + 1, 0]} at one vertex")
+        if net.chain.level == 0 and j % 2 == 1 and j + 2 < len(paths) and v[-1] != paths[j + 2].vertices[0]:
+            problems.append(f"the strict chain does not cross meridian {holes[j + 1, 0]} at one vertex (the twin "
+                            f"rule)")
     inner = [set(p.vertices[1:-1].tolist()) for p in paths]
     if sum(map(len, inner)) != len(set().union(*inner)):
         problems.append("two paths of the chain meet")
@@ -970,7 +978,7 @@ NETS = ["square torus 4x4", "hexagonal torus {6,3}", "R2.1", "R3.1*", "R3.1", "R
 @pytest.mark.parametrize("name", NETS)
 def test_net(name):
     net = _net(name)
-    assert net.genus == LATTICES[name][1]
+    assert net.genus == LATTICES[name][1] and net.chain.level == 0  # these all get a strict chain
     assert _net_problems(net) == []
 
 
@@ -1059,7 +1067,8 @@ NETS_TOO_COARSE = {"R9.17", "R10.13", "R10.14", "R10.16"}
 
 @pytest.mark.slow
 def test_sweep_nets_up_to_genus_10():
-    """Every simple lattice of genus <= 10 gets a net and a sphere part (about 12 minutes), except the known ones."""
+    """Every simple lattice of genus <= 10 gets a net, a sphere part and an embedding (about 15 minutes), except the
+    known ones."""
     items = sorted((m for maps in conder._index().values() for m in maps if m.multiplicity == 1 and m.genus <= 10),
                    key=lambda m: (m.genus, m.sites, m.label))
     problems = []
@@ -1067,7 +1076,9 @@ def test_sweep_nets_up_to_genus_10():
         lattice = graph.map_graph(m)
         try:
             net = surface.net(lattice)
-            found = _net_problems(net) + _sphere_problems(surface.sphere_part(net), lattice)
+            part = surface.sphere_part(net)
+            found = _net_problems(net) + _sphere_problems(part, lattice) + _embedding_problems(surface.embed(part),
+                                                                                                lattice)
             if m.label in NETS_TOO_COARSE:
                 found.append("now fits: take it off NETS_TOO_COARSE")
         except surface.MeshTooCoarseError as error:
@@ -1423,3 +1434,372 @@ def test_locate_points_on_a_crowded_boundary():
     found, weights = surface._locate(xy, triangles, points)
     assert (surface._barycentric(points, xy[triangles[found]]).min(axis=1) > -1e-9).all()
     assert np.allclose(np.einsum("ki,kij->kj", weights, xy[triangles[found]]), points, atol=1e-12)
+
+
+# --- the embedding in space (milestone 5) -----------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=None)
+def _embedding(name):
+    return surface.embed(_sphere_part(name))
+
+
+def _arcs_cross(a, b, c, d):
+    """Whether the short great-circle arcs from a to b and from c to d (rows of arrays of shape (k, 3)) cross.
+
+    Each arc must have its ends on either side of the great circle of the other, by more than a rounding error: arcs
+    on the same great circle do not cross.  The normal of the great circle through p and q is p x (q - p), not p x q:
+    q - p is exact for nearby points, so the normal of a short arc keeps its full precision (p x q of two unit vectors
+    1e-9 apart is a difference of numbers near 1 and has lost all but 7 digits).  The side of a point z is then
+    measured as n . (z - p), which is known to about 1e-16 |z - p|.
+    """
+
+    def sides(p, q, x, y):
+        """Whether x and y lie on opposite sides of the great circle through p and q, beyond rounding."""
+        n = np.cross(p, q - p)
+        n /= np.linalg.norm(n, axis=1, keepdims=True)
+        dx, dy = (n * (x - p)).sum(axis=1), (n * (y - p)).sum(axis=1)
+        ex, ey = 1e-13 * np.linalg.norm(x - p, axis=1), 1e-13 * np.linalg.norm(y - p, axis=1)
+        return (dx * dy < 0) & (np.abs(dx) > ex) & (np.abs(dy) > ey)
+
+    return sides(a, b, c, d) & sides(c, d, a, b) & ((a * c).sum(axis=1) > 0)
+
+
+def _crossings_on_the_sphere(curves, chunk=4096):
+    """The pairs of pieces of the curves on the unit sphere that cross (pieces with a common end do not count), as
+    pairs of (curve, piece).
+
+    Two pieces can only cross if their midpoints are at most half the length of the one plus half that of the other
+    apart.  The pieces are sorted into classes of lengths within a factor of 2, and every piece looks for candidates in
+    every class within its own half length plus the longest half length of the class, a chunk at a time: so the
+    memory stays small even where most pieces are short and a few long.
+    """
+    from scipy.spatial import cKDTree
+    starts, ends, owner = [], [], []
+    for e, curve in enumerate(curves):
+        on = np.abs(np.linalg.norm(curve, axis=1) - 1) < 1e-12
+        both = np.flatnonzero(on[:-1] & on[1:] & (curve[1:] != curve[:-1]).any(axis=1))
+        starts.append(curve[both])
+        ends.append(curve[both + 1])
+        owner += [(e, int(k)) for k in both]
+    a, b = np.concatenate(starts), np.concatenate(ends)
+    mid, half = (a + b) / 2, np.linalg.norm(b - a, axis=1) / 2
+    level = np.floor(np.log2(half / half.min())).astype(np.int64)
+    found = []
+    for cls in np.unique(level):
+        members = np.flatnonzero(level == cls)
+        tree, reach = cKDTree(mid[members]), half[members].max()
+        for lo in range(0, len(a), chunk):
+            near = tree.query_ball_point(mid[lo:lo + chunk], 1.01 * (half[lo:lo + chunk] + reach))
+            i = np.repeat(np.arange(lo, lo + len(near)), [len(x) for x in near])
+            j = members[np.concatenate(near).astype(np.int64)]
+            i, j = i[j > i], j[j > i]  # each pair once: from the piece with the smaller number
+            common = ((a[i] == a[j]).all(axis=1) | (a[i] == b[j]).all(axis=1) | (b[i] == a[j]).all(axis=1)
+                      | (b[i] == b[j]).all(axis=1))
+            i, j = i[~common], j[~common]
+            cross = _arcs_cross(a[i], b[i], a[j], b[j])
+            found += [(owner[x], owner[y]) for x, y in zip(i[cross].tolist(), j[cross].tolist())]
+    return found
+
+
+def _distances_to_pieces(points, line):
+    """The distance of every point to every piece of a polyline, shape (P, K) for K pieces."""
+    a, b = line[:-1], line[1:]
+    d = b - a
+    t = np.clip(np.einsum("pkj,kj->pk", points[:, None] - a[None], d) / (d * d).sum(axis=1), 0, 1)
+    return np.linalg.norm(points[:, None] - (a + t[..., None] * d), axis=2)
+
+
+def _tube_problems(emb, k):
+    """What is wrong with tube k of an embedding, as a list."""
+    tube, part, problems = emb.tubes[k], emb.part, []
+    net, ref = part.net, part.reference
+    n_rings, r = len(tube.s), tube.radius
+    center, east, north = _hole_frames(ref.longitudes)
+    phi = np.linspace(0, 2 * np.pi, 13)
+
+    def on_hole(h, angle):
+        return np.cos(ref.radius) * center[h] + np.sin(ref.radius) * (
+            np.cos(angle)[:, None] * east[h] + np.sin(angle)[:, None] * north)
+
+    # The ends are the circles of A_k and B_k, phi at pi - phi on B_k; the frame is orthonormal, without a twist
+    if not (np.isclose(r, np.sin(ref.radius)) and np.allclose(tube.points(0, phi), on_hole(2 * k, phi), atol=1e-14)
+            and np.allclose(tube.points(n_rings - 1, phi), on_hole(2 * k + 1, np.pi - phi), atol=1e-14)):
+        problems.append(f"the ends of tube {k} are not the circles of its holes")
+    along = tube.axis[2:] - tube.axis[:-2]  # central differences at the inner rings (the ends are checked above)
+    along /= np.linalg.norm(along, axis=1, keepdims=True)
+    mid = (n_rings - 1) // 2
+    if not (np.allclose(np.linalg.norm(tube.normal, axis=1), 1) and np.allclose(tube.normal @ north, 0)
+            and np.abs((tube.normal[1:-1] * along).sum(axis=1)).max() < 1e-2 and tube.normal[mid] @ tube.axis[mid] < 0
+            and np.allclose(tube.s, np.linspace(0, 1, n_rings))):
+        problems.append(f"the frame of tube {k} is not in the plane of the equator, across the axis, inwards")
+
+    # The meridian: every vertex at its angles on A_k and B_k, in the same cyclic order at every ring
+    meridian = net.handles[net.chain.holes[2 * k, 0]].meridian
+    at = []
+    for side in (0, 1):
+        copies = np.flatnonzero(part.hole == 2 * k + side)
+        at.append(dict(zip(net.origin[copies].tolist(), part.angle[copies].tolist())))
+    on_a = np.array([at[0][x] for x in tube.vertices.tolist()])
+    on_b = np.array([at[1][x] for x in tube.vertices.tolist()])
+    miss_a = np.abs((tube.angle - on_a + np.pi) % (2 * np.pi) - np.pi).max()
+    miss_b = np.abs((tube.angle + tube.twist - (np.pi - on_b) + np.pi) % (2 * np.pi) - np.pi).max()
+    if not np.array_equal(tube.vertices, meridian.vertices) or max(miss_a, miss_b) > 1e-12:
+        problems.append(f"the meridian on tube {k} is not at its angles on the holes")
+    order = np.argsort(tube.angle)
+    psi = tube.angle[order][None] + tube.s[:, None] * tube.twist[order][None]
+    if not ((np.diff(psi, axis=1) > 0).all() and (psi[:, -1] - psi[:, 0] < 2 * np.pi).all()):
+        problems.append(f"the meridian on tube {k} does not keep its order")
+    if np.abs(tube.twist).max() > np.pi + 1e-9 and np.abs(tube.twist - 2 * np.pi * np.round(
+            np.median(tube.twist) / (2 * np.pi))).sum() < np.abs(tube.twist).sum():
+        problems.append(f"tube {k} twists more than it needs to")
+
+    # In space: out of the sphere between its ends, and every ring further than the radius from the axis two rings away
+    # and more (so that other parts of the tube do not come close)
+    ring = tube.points(np.arange(n_rings)[:, None], np.linspace(0, 2 * np.pi, 64, endpoint=False)[None])
+    if (np.linalg.norm(ring[1:-1], axis=2) <= 1).any():
+        problems.append(f"tube {k} meets the sphere")
+    apart = _distances_to_pieces(ring.reshape(-1, 3), tube.axis).reshape(n_rings, -1, n_rings - 1)
+    far = np.abs(np.arange(n_rings - 1)[None] + 0.5 - np.arange(n_rings)[:, None]) >= 2
+    if apart.transpose(0, 2, 1)[far].min(initial=np.inf) < 0.95 * r:
+        problems.append(f"tube {k} comes close to itself")
+    curve = emb.meridians[k]
+    around = curve - tube.axis[mid]
+    turned = np.diff(np.unwrap(np.arctan2(around @ north, around @ tube.normal[mid])))
+    if not (np.array_equal(curve[0], curve[-1]) and np.allclose(np.linalg.norm(around, axis=1), r)
+            and _distances(tube.points(mid, tube.angle + tube.s[mid] * tube.twist), curve).max() < 1e-12
+            and np.isclose(abs(turned.sum()), 2 * np.pi) and ((turned > 0).all() or (turned < 0).all())):
+        problems.append(f"the meridian of tube {k} is not once around the middle of the tube, through its vertices")
+    return problems
+
+
+def _embedding_problems(emb, lattice):
+    """What is wrong with an embedding in space, as a list."""
+    part, problems = emb.part, []
+    net, ref, mesh, g = part.net, part.reference, part.net.mesh, emb.genus
+    n, p = len(lattice.nbrs), len(lattice.nbrs[0])
+    if len(emb.tubes) != g or [t.index for t in emb.tubes] != list(range(g)):
+        problems.append("there is not one tube for every handle, in the order of the chain")
+        return problems
+    for k in range(g):
+        problems += _tube_problems(emb, k)
+    if net.chain.level == 0 and max(np.abs(t.twist).max() for t in emb.tubes) > 1e-9:
+        problems.append("a strict chain, but a handle twists")
+    from scipy.spatial import cKDTree
+    rings = [t.points(np.arange(len(t.s))[:, None], np.linspace(0, 2 * np.pi, 64)[None]).reshape(-1, 3)
+             for t in emb.tubes]
+    for k in range(g):
+        for j in range(k):
+            if cKDTree(rings[j]).query(rings[k])[0].min() < 0.5 * emb.tubes[k].radius:
+                problems.append(f"tubes {j} and {k} come close")
+
+    # The sites and the edges: the sites where the sphere part has them, every edge between its two sites
+    first = np.searchsorted(net.origin, np.arange(n))
+    if emb.sites.shape != (n, 3) or not np.array_equal(emb.sites, part.xyz[first]):
+        problems.append("the sites are not where the sphere part has them")
+    for c in range(n):
+        for k, e in enumerate(lattice.sides[c]):
+            if sorted(emb.edges[e].tolist()) != sorted([c, lattice.nbrs[c][k]]):
+                problems.append(f"edge {e} does not join site {c} to its neighbour {lattice.nbrs[c][k]}")
+    for e, curve in enumerate(emb.curves):
+        if not (np.array_equal(curve[0], emb.sites[emb.edges[e, 0]])
+                and np.array_equal(curve[-1], emb.sites[emb.edges[e, 1]])):
+            problems.append(f"the curve of edge {e} does not run between its sites")
+
+    # Over the handles: the curve of every edge leaves the sphere once for every meridian it crosses, and runs along the
+    # line of the vertex where it crosses on the tube, from the hole on the side it comes from
+    slot = {x: (t.index, j) for t in emb.tubes for j, x in enumerate(t.vertices.tolist())}
+    on_sphere = []
+    for e, curve in enumerate(emb.curves):
+        crossed = [slot[x] for x in mesh.polylines[e, 1:-1].tolist() if x in slot]
+        off = np.abs(np.linalg.norm(curve, axis=1) - 1) > 1e-12
+        runs = np.flatnonzero(np.diff(np.concatenate([[0], off.astype(np.int8), [0]]))).reshape(-1, 2)
+        on_sphere.append(curve[~off])
+        if len(runs) != len(crossed):
+            problems.append(f"edge {e} leaves the sphere {len(runs)} times but crosses {len(crossed)} meridians")
+            continue
+        for (lo, hi), (k, j) in zip(runs.tolist(), crossed):
+            t = emb.tubes[k]
+            line = t.points(np.arange(len(t.s)), t.angle[j] + t.s * t.twist[j])
+            got = curve[lo - 1:hi + 1]
+            if not (len(got) == len(line) and (np.allclose(got, line, atol=1e-12)
+                                               or np.allclose(got, line[::-1], atol=1e-12))):
+                problems.append(f"edge {e} does not run over handle {k} along the line of its crossing")
+
+    # On the sphere, the curves keep out of the polygons of the reference surface on the holes, and do not cross
+    center, east, north = _hole_frames(ref.longitudes)
+    corner = ref.points[np.unique(ref.origin[ref.boundary])]
+    points = np.concatenate(on_sphere)
+    for h in range(2 * g):
+        on = np.abs(np.arccos(np.clip(corner @ center[h], -1, 1)) - ref.radius) < 1e-12
+        ring = corner[on][np.argsort(np.arctan2(corner[on] @ north, corner[on] @ east[h]))]
+        near = points[np.arccos(np.clip(points @ center[h], -1, 1)) < ref.radius]
+        if (near @ np.cross(ring, np.roll(ring, -1, axis=0)).T > 1e-12).all(axis=1).any():
+            problems.append(f"a curve runs into hole {h}")
+    crossings = _crossings_on_the_sphere(emb.curves)
+    if crossings:
+        problems.append(f"{len(crossings)} pairs of pieces of the curves cross on the sphere (curve, piece): "
+                        f"{crossings[:3]}")
+
+    # The rotation system: around every site, the curves leave in the order of its neighbours, counterclockwise as seen
+    # from outside, as their first pieces show
+    away = np.empty((n, p, 3))
+    for c, row in enumerate(lattice.sides):
+        for k, e in enumerate(row):
+            curve = emb.curves[e]
+            away[c, k] = curve[1] - curve[0] if emb.edges[e, 0] == c else curve[-2] - curve[-1]
+    site = emb.sites
+    first = away[:, 0] / np.linalg.norm(away[:, 0], axis=1, keepdims=True)
+    turn = np.arctan2(np.einsum("ckj,cj->ck", away, np.cross(site, first)), np.einsum("ckj,cj->ck", away, first))
+    turn = turn % (2 * np.pi)
+    turn[:, 0] = 0
+    wrong = np.count_nonzero((np.diff(turn, axis=1) <= 0).any(axis=1))
+    if wrong:
+        problems.append(f"the curves leave {wrong} of the {n} sites in the wrong order")
+
+    # The surface: triangles outwards, the sphere part on the sphere, every tube closing its holes
+    v, tri = emb.vertices, emb.triangles
+    n_sphere = len(ref.triangles)
+    if len(emb.site) != len(tri) or not np.array_equal(v[:len(ref.points)], ref.points) or not np.array_equal(
+            tri[:n_sphere], ref.origin[ref.triangles]):
+        problems.append("the surface does not start with the reference surface")
+    a, b, c = v[tri[:, 0]], v[tri[:, 1]], v[tri[:, 2]]
+    outward = np.cross(b - a, c - a)
+    axes = np.concatenate([t.axis for t in emb.tubes])
+    centroid = (a + b + c)[n_sphere:] / 3
+    if not ((outward[:n_sphere] * a[:n_sphere]).sum(axis=1) > 0).all() or not (
+            (outward[n_sphere:] * (centroid - axes[cKDTree(axes).query(centroid)[1]])).sum(axis=1) > 0).all():
+        problems.append("the triangles of the surface do not all face outwards")
+    if emb.site.min() < 0 or emb.site.max() >= n:
+        problems.append("the triangles are not in the tiles of the sites")
+    edges = np.sort(np.stack([tri, np.roll(tri, -1, axis=1)], axis=2).reshape(-1, 2), axis=1)
+    _, count = np.unique(edges, axis=0, return_counts=True)
+    gaps = np.count_nonzero(count == 1)  # edges with one triangle: where a tube meets the reference surface
+    around_holes = sum(np.count_nonzero(np.abs(np.arccos(np.clip(ref.points @ center[h], -1, 1)) - ref.radius)
+                                        < 1e-9) for h in range(2 * g))
+    if gaps < 2 * around_holes:
+        problems.append("the tubes do not end on the rims of the holes")
+    return problems
+
+
+EMBEDDINGS = ["square torus 4x4", "hexagonal torus {6,3}", "R2.1", "R3.1*", "R3.1", "R4.2", "R4.6"]
+
+
+@pytest.mark.parametrize("name", EMBEDDINGS)
+def test_embed(name):
+    emb = _embedding(name)
+    assert emb.genus == LATTICES[name][1] and emb.part is _sphere_part(name)
+    assert _embedding_problems(emb, _lattice(name)) == []
+    assert set(emb.site.tolist()) == set(range(len(_lattice(name).nbrs)))  # every tile shows
+
+
+def test_embed_of_a_relaxed_chain():
+    """R4.1 needs a relaxed chain: the spine leaves a meridian elsewhere than at the twin of its arrival, so a handle
+    twists, and the curves wind around its tube without crossing."""
+    lattice = graph.map_graph(_menu_item("R4.1"))
+    part = surface.sphere_part(surface.net(lattice))
+    emb = surface.embed(part)
+    assert part.net.chain.level > 0 and max(np.abs(t.twist).max() for t in emb.tubes) > 1
+    assert _net_problems(part.net) == [] and _sphere_problems(part, lattice) == []
+    assert _embedding_problems(emb, lattice) == []
+
+
+def test_embed_of_a_lattice_and_of_a_pbc_graph():
+    a, b = surface.embed(_lattice("R2.1")), surface.embed(HyperbolicPBCGraph(3, 8, "R2.1"))
+    c = _embedding("R2.1")
+    for x, y, z in [(a.sites, b.sites, c.sites), (a.vertices, b.vertices, c.vertices), (a.site, b.site, c.site),
+                    (np.concatenate(a.curves), np.concatenate(b.curves), np.concatenate(c.curves))]:
+        np.testing.assert_array_equal(x, y)
+        np.testing.assert_array_equal(x, z)
+    assert _embedding_problems(surface.embed(_net("R2.1"), samples=2, rings=2, around=3), _lattice("R2.1")) == []
+
+
+def test_embed_rejects():
+    with pytest.raises(ValueError, match="simple lattices only, but in this one two sites share more than one edge"):
+        surface.embed(_lattice("R2.3"))
+    with pytest.raises(ValueError, match="simple lattices only, but in this one an edge joins a site to itself"):
+        surface.embed(_lattice("R2.6"))
+    with pytest.raises(ValueError, match="genus >= 1; this one is a sphere"):
+        surface.embed(_lattice("cube {4,3}"))
+    part = _sphere_part("R2.1")
+    for keyword, value, message in [("samples", 1, "samples must be an integer >= 2"),
+                                    ("rings", 1, "rings must be an integer >= 2"),
+                                    ("around", 2, "around must be an integer >= 3"),
+                                    ("height", 0, "height must be a number > 0"),
+                                    ("height", "1", "height must be a number > 0")]:
+        with pytest.raises(ValueError, match=message):
+            surface.embed(part, **{keyword: value})
+    with pytest.raises(ValueError, match="the tube of handle 0 .*; choose another height"):
+        surface.embed(part, height=0.01)  # its middle stays inside the sphere
+
+
+def test_least_twist():
+    a = np.array([0.0, 1, 2, 3, 4, 5])
+    np.testing.assert_allclose(surface._least_twist(a, a), 0, atol=1e-15)
+    np.testing.assert_allclose(surface._least_twist(a, a + 0.3), 0.3)
+    np.testing.assert_allclose(surface._least_twist(a, a + 2 * np.pi - 0.3), -0.3)  # back, not almost once around
+    bend = np.array([0.1, -0.2, 0.0, 0.3, 0.1, 0.0])
+    np.testing.assert_allclose(surface._least_twist(a, a + bend + 4 * np.pi), bend, atol=1e-12)
+    # across 0: the order around the circle is kept, though the angles on either side of 0 change places
+    np.testing.assert_allclose(surface._least_twist(np.array([0.1, 3, 6]), np.array([6.2, 2.9, 5.9])),
+                               [6.1 - 2 * np.pi, -0.1, -0.1], atol=1e-12)
+    with pytest.raises(RuntimeError, match="reflection"):
+        surface._least_twist(a, -a)
+    with pytest.raises(RuntimeError, match="reflection"):
+        surface._least_twist(a, np.array([0.0, 0, 2, 3, 4, 5]))
+
+
+def test_segment_images_are_exact():
+    """The points along a segment cut it into pieces that each lie in one triangle of the reference surface, so their
+    images are arcs of great circles; and every point is the image of its place on the segment."""
+    part = _sphere_part("R3.1*")
+    rng = np.random.default_rng(3)
+    corners = part.xy[part.net.triangles[rng.integers(len(part.net.triangles), size=(40, 2))]]
+    ends = (corners * rng.dirichlet(np.ones(3), size=(40, 2))[..., None]).sum(axis=2)  # two points inside the net
+    start, stop = ends[:, 0], ends[:, 1]
+    points, t, starts = surface._segment_images(part, start, stop, samples=3)
+    seg = np.repeat(np.arange(40), np.diff(np.append(starts, len(points))))
+    assert (np.diff(t)[seg[1:] == seg[:-1]] > 0).all() and ((t > 0) & (t < 1)).all()
+    assert np.allclose(points, surface._to_sphere(part.reference, start[seg] + t[:, None] * (stop - start)[seg]),
+                       atol=1e-12)
+    assert np.bincount(seg, minlength=40).min() >= 2  # the two evenly spaced points at least
+    ref = part.reference
+    knots = [np.concatenate([[0.0], t[seg == k], [1.0]]) for k in range(40)]
+    for k, knot in enumerate(knots):
+        a = start[k] + knot[:-1, None] * (stop[k] - start[k])
+        b = start[k] + knot[1:, None] * (stop[k] - start[k])
+        found, _ = surface._locate(ref.xy, ref.triangles, (a + b) / 2)
+        corners = ref.xy[ref.triangles[found]]
+        assert surface._barycentric(a, corners).min() > -1e-9 and surface._barycentric(b, corners).min() > -1e-9
+
+
+def test_segment_images_through_corners():
+    """Segments through corners of the reference surface get one point at the corner, not a cluster of them."""
+    part = _sphere_part("R3.1*")
+    ref = part.reference
+    inner = np.setdiff1d(np.arange(len(ref.xy)), ref.boundary)
+    rng = np.random.default_rng(5)
+    corner = ref.xy[rng.choice(inner, 30, replace=False)]
+    turn = rng.uniform(0, 2 * np.pi, 30)
+    step = 1e-3 * np.stack([np.cos(turn), np.sin(turn)], axis=1)
+    points, t, starts = surface._segment_images(part, corner - step, corner + step, samples=3)
+    seg = np.repeat(np.arange(30), np.diff(np.append(starts, len(points))))
+    assert (np.diff(t)[seg[1:] == seg[:-1]] > 1e-12).all()
+    at_corner = surface._to_sphere(ref, corner)
+    assert all(np.linalg.norm(points[seg == k] - at_corner[k], axis=1).min() < 1e-9 for k in range(30))
+
+
+def test_embedding_checks_notice_problems():
+    emb = _embedding("R2.1")
+    lattice = _lattice("R2.1")
+    a, b, c, d = (np.array([[0.0, -0.1, 1]]), np.array([[0.0, 0.1, 1]]), np.array([[-0.1, 0, 1]]),
+                  np.array([[0.1, 0, 1]]))
+    a, b, c, d = (x / np.linalg.norm(x) for x in (a, b, c, d))
+    assert _arcs_cross(a, b, c, d).tolist() == [True] and _arcs_cross(a, c, b, d).tolist() == [False]
+    assert _arcs_cross(a, (a + b) / 2, (a + b) / 2, b).tolist() == [False]  # on the same great circle
+    mirror = np.array([1.0, 1, -1])
+    flipped = emb._replace(sites=emb.sites * mirror, curves=[curve * mirror for curve in emb.curves])
+    assert "the curves leave 16 of the 16 sites in the wrong order" in _embedding_problems(flipped, lattice)
+    crossed = emb._replace(curves=emb.curves[:-1] + [np.concatenate([emb.curves[-1][:1], emb.curves[0][3:-3][::7],
+                                                                     emb.curves[-1][-1:]])])
+    assert any("cross on the sphere" in problem for problem in _embedding_problems(crossed, lattice))

@@ -1,9 +1,10 @@
 # 3D plots of PBC graphs on their genus-g surface: feasibility and plan
 
-Status: milestones 0–4 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
-`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `sphere_part`;
-`plot_net` in `src/hypertiling/graphics/pbc3d.py`; tests in `tests/test_pbc_surface.py`). The rest is plan. Scope:
-simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to about 10.
+Status: milestones 0–5 done (`src/hypertiling/pbc/surface.py`: `flag_mesh`, `refine`, `tree_cotree`,
+`homology_class`, `meridians`, `handles`, `cut`, `chain`, `floater`, `net`, `reference_surface`, `sphere_part`,
+`embed` with `Tube` and `SurfaceEmbedding`; `plot_net` in `src/hypertiling/graphics/pbc3d.py`; tests in
+`tests/test_pbc_surface.py`). The rest is plan. Scope: simple lattices (`pbc_menu(p, q, simple=True)`), genus 1 to
+about 10.
 
 ## 1. What `hypertiling.pbc` already provides
 
@@ -169,7 +170,8 @@ differently:
 * **Results** (simple lattices of genus ≤ 10): 76 of 80 get a net, all 38 of genus ≤ 8 among them. Final level:
   refine 2 for 30, refine 3 for 27, refine 4 for 19. Up to genus 8 a net takes under 1 s at refine 2 and up to
   12 s at refine 4. Some genus 9–10 lattices need refine 4 (up to 88k vertices, 10–40 s). 21 of the 76 needed the
-  relaxed chain. Not fitting at refine 4: R9.17, R10.13, R10.14 ({6,6}-like, few large sites) stop at the same
+  relaxed chain. (Counted by `Chain.level` in milestone 5: 35 relaxed, 24 at level 1 and 11 at level 2. 18 of them
+  break the twin rule and twist a handle; the other 17 keep it anyway.) Not fitting at refine 4: R9.17, R10.13, R10.14 ({6,6}-like, few large sites) stop at the same
   number of handles even at refine 5, so the greedy handle order is the limit there, not resolution (next step:
   backtrack over earlier handles). R10.16 fits at refine 5 (78k vertices, 30 s). The slow test
   `test_sweep_nets_up_to_genus_10` keeps these four as known failures.
@@ -273,8 +275,13 @@ As built (milestone 4):
   checks above, in at most 1.6 s (R10.1, 88k vertices in the net); the net dominates. The slow test
   `test_sweep_nets_up_to_genus_10` now checks the sphere parts too, but it fails already at fc8e87c (milestone 3):
   `_net_problems` asserts that the spine leaves B_k from the twin of its arrival at A_k, and the relaxed chains of 18
-  lattices do not (`chain` drops that rule on purpose). To decide: record the level of relaxation in `Chain` and
-  assert the rule only for strict chains, or drop the assertion.
+  lattices do not (`chain` drops that rule on purpose). Decided in milestone 5: `Chain.level` records the relaxation (0
+  strict, 1 without the window and twin rules, 2 with the 1-ring penalty), and the twin rule is asserted only for
+  strict chains. The rule is about quality, not correctness. Twisted handles are drawn correctly (§4.7), but on strict
+  chains the assertion still guards against regressions. Strict chains are also checked to leave every tube with a
+  twist of exactly 0. R4.1 is a fast test of a relaxed chain (level 1, a handle twisted by 2.47). Checked one
+  lattice at a time on all 76: the 41 strict chains have no twist, and the 35 relaxed ones pass every check of
+  `_net_problems`, `_sphere_problems` and `_embedding_problems`.
 
 ### 4.7 Handles
 
@@ -284,6 +291,74 @@ As built (milestone 4):
 * A graph polyline through x runs along the tube on θ(t) = (1−t)·θ_A(x) + t·θ̃_B(x). Here θ̃_B is the lift of
   the circle map θ_A ↦ θ_B with the least total twist. Assert that this map is orientation-preserving; the
   interpolation is then injective at every t, so curves on a tube never cross.
+
+As built (milestone 5):
+
+* `embed(lattice, *, refine, max_refine, roots, seed, radius, longitudes, spacing, height, samples=4, rings=32,
+  around=48)` returns a `SurfaceEmbedding` (§5). It takes a lattice, a mesh, a net or a sphere part.
+* **Tube** (`Tube`). The axis is a cubic Hermite curve in the equatorial plane, from the centre cos ρ·c_A of the circle of
+  A_k with the tangent L·c_A to the centre of B_k with the tangent −L·c_B (c = the centre of the hole on the sphere). It
+  leaves and enters the sphere radially and stays between the longitudes of A_k and B_k, so the tubes of different
+  handles keep to their own sectors. L puts the middle of the axis at the height H above the sphere; by default H =
+  max(3r, 0.6 × the distance between the centres of the holes). The cross-section is a circle of radius r = sin ρ, that
+  of the holes. The frame is the in-plane normal towards the inside of the arch plus z. For a planar curve that frame
+  is exactly rotation-minimising, so no frame correction is needed. At s = 0 it gives the circle of A_k with φ its
+  angle, and at s = 1 the circle of B_k at π − φ. The rings are evenly spaced by arc length.
+* **Twist** (`_least_twist`). For every meridian vertex: the angle a on A_k and π − b on B_k. The code checks that these
+  keep their cyclic order (orientation-preserving, else an internal error) and lifts b with the least Σ|twist|. On the
+  tube the vertex runs along φ = a + s·twist. As §4.6 predicted, every strict chain gives a twist of exactly 0. Relaxed
+  chains twist by up to about half a turn (R9.5\*: 3.09).
+* **Fit checks** (ValueError, for a custom `height`, `radius` or `longitudes`): r·κ ≤ 0.9 along the axis, points
+  of the axis more than πr apart along it are more than 2r apart in space, the inner rings stay out of the sphere, and
+  the longitude sectors of the tubes are disjoint. The defaults pass for every genus up to 10.
+* **Curves on the sphere are exact.** First finding: uniformly densified curves (4 points per mesh edge) crossed and
+  flipped the order of the edges at sites (R4.2: 2 crossings, 2 sites), with pieces up to 0.25 long where the map
+  stretches. The sphere part is linear on every triangle of D_ref, followed by the radial projection. So the image of a
+  straight step in D's disk map is a chain of great-circle arcs, with corners where the step crosses edges of D_ref.
+  `_segment_images` finds these corners: it locates samples, bisects until consecutive samples lie in the same or
+  neighbouring triangles, and adds the crossing of the common edge. With the corners, the curves are the exact images
+  of the polylines. They cannot cross (the map is one to one), and the first piece at a site leaves in the exact
+  direction. Second finding: an end of a step is often a corner of D_ref (sites on the chain, meridian vertices). A
+  probe at t = 1e-9 from the end, as close as `_locate`'s tolerance, landed in the wrong triangle at that corner, and an
+  edge then left its site on the wrong side (R6.1, R6.6, R7.1, R8.2, R9.14). Instead, the code bisects towards each end
+  until the triangle of the nearest sample contains the end. Third finding: a step that runs through a corner of D_ref
+  (to rounding) had its crossing rejected a hair beyond the edge's end, and the bisection piled a dozen points within
+  1e-10 onto the corner (R4.2, R9.16: pieces of length 0). Now a crossing within 1e-9 of an edge's end counts as one
+  at that end. Only the evenly spaced samples, the crossings and one point per corner passed through are drawn (the
+  bisection samples only locate), and points closer than 1e-12 along the step to the previous one or to an end are
+  dropped. "Exact" holds up to about 1e-10: `_locate` accepts points up to 1e-9 (barycentric) outside a triangle and
+  clamps them. Near a corner, the triangles around it then give points within about 1e-12 of each other in no clear
+  order (R10.5: five pieces totalling 3.5e-12). So a curve drops every point closer than 1e-9 to the one before.
+  Sites, hole points and tube points always stay. Genuine corners a few 1e-9 apart (R10.2\*) are kept.
+* **Surface.** D_ref's triangles with the chain closed (indexed by point, not by disk vertex). Each triangle gets the
+  site of D's triangle under its centroid, located in D's disk map. Each tube adds a grid of rings × angles. The angles
+  are D_ref's angles on A_k, π − its angles on B_k, and `around` evenly spaced ones. The end rings are moved onto
+  D_ref's polygon on the hole (along rays from the centre), so the tubes close the holes without slivers. A tube cell
+  takes the tile of the triangle beside the piece of meridian it lies on (following the twist): on A_k's side for
+  s < ½ and on B_k's side beyond. `meridians` are the meridians as closed curves around the middle rings.
+* **Tests** (`_embedding_problems`). Tubes: the ends are the hole circles, the frame, the meridian at its angles and in
+  its order at every ring, the least twist, outside the sphere, no ring within 0.95r of the axis two rings away, tubes
+  apart. Curves: each runs between its sites and leaves the sphere once per meridian crossing, along the tube line of
+  its crossing vertex. On the sphere the curves stay out of D_ref's hole polygons, and no two pieces cross. Surface:
+  every triangle faces outwards, and the tubes end on the rims. The test helpers are checked to notice a mirrored
+  drawing and a rerouted curve.
+* **The crossing test needs care** (`_crossings_on_the_sphere`, `_arcs_cross`). Candidate pairs are pieces whose
+  midpoints are at most half of one length plus half of the other apart. In a first version, every piece searched
+  within the longest piece's length. That gave 4.4 GB for R9.2 and 5.2 GB for R10.1\* (median piece 0.0025, longest
+  0.073), enough to crash the editor. Now pieces are grouped into length classes within a factor of 2, and each piece
+  searches each class within its own half length plus the class's longest half, a chunk at a time. R9.2 then peaks at
+  350 MB, the same as `embed` itself. The sides of a great circle need a precise normal: p × q of two unit vectors
+  4e-9 apart keeps only about 7 digits. That flagged a false crossing between pieces 397 and 399 of one curve of R10.2\*,
+  with two pieces of 7e-9 and 4e-9 in between. p × (q − p) keeps full precision, because q − p is exact for nearby
+  floats.
+* **Sweep** (all simple lattices of genus ≤ 10 that get a net): all 76 pass `_embedding_problems`; the 4 of
+  `NETS_TOO_COARSE` get no net. The first 58, up to R9.2\*, were checked before the last two fixes (the corner
+  clusters and points closer than 1e-9) and with the first crossing test. The other 18, R9.2 and genus 10, were
+  checked with the final code, one lattice per process. `embed` takes 0.5–3 s (3 s for R10.1\*, 83k vertices). The net
+  dominates, up to 40 s at refine 4. A whole run, from net to checks, peaks at 510 MB (R10.1\*). Relaxed chains twist
+  their handles by up to 3.12 (R10.3).
+* Not yet (milestone 6/7): the curves are not lifted off the surface for rendering, and a tube meets the sphere along a
+  crease (a flare that leaves the sphere tangentially would hide it).
 
 ### 4.8 Rendering
 
@@ -300,12 +375,13 @@ As built (milestone 4):
 ## 5. Code layout and API
 
 * `src/hypertiling/pbc/surface.py` (numpy/scipy, plus matplotlib's triangle finder): `flag_mesh`, `refine`,
-  `tree_cotree`, `meridians`, `cut`, `chain`, `reference_surface(g)`, `floater`, `sphere_part` (done), and the entry
-  point `embed(lattice, genus, *, refine=2, seed=0) -> SurfaceEmbedding`. `embed` also accepts a
-  `HyperbolicPBCGraph`.
-* `SurfaceEmbedding` (NamedTuple): `site_xyz (n,3)`, `edges` [(c, d, polyline xyz)], `surface` (vertices,
-  triangles, site of each triangle), `tubes`, `meridians` (for overlays), `net` (disk coordinates and
-  boundary labels), `genus`.
+  `tree_cotree`, `meridians`, `cut`, `chain`, `reference_surface(g)`, `floater`, `sphere_part`, and the entry
+  point `embed(lattice, *, refine=2, seed=0, ...) -> SurfaceEmbedding` (all done; no `genus` argument, the genus is
+  the lattice's). `embed` also accepts a `HyperbolicPBCGraph`, a mesh, a net or a sphere part.
+* `SurfaceEmbedding` (NamedTuple), as built: `part` (the sphere part; `part.net` the net with its disk coordinates and
+  boundary labels), `tubes`, `sites (n,3)`, `edges (E,2)` with `curves` (one xyz array per lattice edge, numbered as
+  in `lattice.sides`), the surface as `vertices`, `triangles` and `site` (the tile of every triangle), `meridians`
+  (for overlays), and `genus`.
 * `src/hypertiling/graphics/pbc3d.py` (moved there from `pbc/plot3d.py`, see `pbc_integration_plan.md`):
   `plot_pbc_graph_3d(emb, *, site_values=None, tiles=True, backend="plotly")` and `plot_net(net)` (done).
 * `examples/pbc_plot3d.py`: a command-line script, e.g. `python examples/pbc_plot3d.py 7 3 'R3.1*' --out klein.html`.
@@ -338,7 +414,7 @@ As built (milestone 4):
 3. Cuts and chain → disk, plus `plot_net` (first visible output: a 2D net). Done, see "As built" in §4.4.
 4. Reference surface, Floater maps and composition → the sphere part with holes. Done, see "As built" in §4.5 and
    §4.6.
-5. Handles and the curves on them; the end-to-end rotation-system test.
+5. Handles and the curves on them; the end-to-end rotation-system test. Done, see "As built" in §4.7.
 6. Plotting and the example script; first 3D pictures (R2.1, R3.1\*, R4.2).
 7. Polish: flip-checked tangential relaxation for even site spacing, several rows of holes for g > 8,
    colour options.
