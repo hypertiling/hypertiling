@@ -3,8 +3,9 @@
 Goal: PBC lattices should be created, simulated on and plotted exactly the way users already handle
 open lattices.
 
-State: branch `pbc`, steps 1 (packaging) and 2 (public API) done on 2026-12-01. The full suite passes
-(1,705 tests); 16 slow ones are deselected by default.
+State: branch `pbc`, steps 1 (packaging), 2 (public API) and 3 (docs, examples, CI) done on 2026-12-01,
+except moving the GRC fix into its own PR. The full suite passes (1,709 tests); 16 slow ones are deselected
+by default.
 
 ## How hypertiling is used today
 
@@ -29,7 +30,8 @@ State: branch `pbc`, steps 1 (packaging) and 2 (public API) done on 2026-12-01. 
 | Open lattices from relators | `pbc/obc.py` (`RelatorTiling`) | A draft, not public API. It has the GRC interface plus cyclic neighbour lists. |
 | Notes | `pbc_construction.md`, `pbc_plot3d_plan.md`, `pbc_beyond_conder.md` | Dev notes. |
 
-Still missing: there is no docs page, no changelog entry and no README section.
+Docs (`doc/pbc.rst`), the first-steps notebook `examples/pbc.ipynb`, a README section and a CHANGELOG entry
+were added in step 3.
 
 ## Plan
 
@@ -103,7 +105,26 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
   tests already use, and other censuses. Add `from_permutations` later, when the recommendations of
   `pbc_beyond_conder.md` land.
 
-### 3. Docs, examples, CI, hygiene
+### 3. Docs, examples, CI, hygiene (done, except the GRC PR)
+
+Done as listed below. Details settled on the way:
+
+* Citation: both papers and the list (Conder and Dobcsányi 2001, Conder 2009, the list of 2012/2013), in the
+  README, `doc/pbc.rst`, the `HyperbolicPBCGraph` docstring and `pbc.ipynb`.
+* `animations.ipynb`: the bug was in `AnimatorPath`, which passed `frames` as a numpy integer; matplotlib 3.7 and
+  later make it the `maxlen` of a deque. Fixed, with `tests/test_animation.py`.
+* `pbc.ipynb` compares R129.1\* (1536 sites) with an open {7,3} lattice of 7 layers (1625 sites, 62% on the
+  boundary): the periodic Laplacian has a gap (0.77, 21-fold), the open one eigenvalues down to 0 (a line through
+  the centre cuts it in two halves along 26 edges); the Ising model orders below T ≈ 5.5 on the periodic lattice
+  and loses order at T ≈ 3.5 on the open one. It runs in about 30 s.
+* The docs build (`hatch run doc:build`) had no notebooks: the toctrees name `../examples/x`, which Sphinx reads
+  as `doc/examples/x`, and only the old GitLab job copied the notebooks there. `doc/conf.py` now copies them. It also
+  skips the "Alias for field number" members of NamedTuples, which duplicated their Attributes sections.
+* CI: the slow sweeps run in a job of their own, `slow-sweeps` (GitHub: `workflow_dispatch` only; GitLab: manual).
+  The GitLab install jobs for Python 3.5, 3.7 and Debian bullseye (Python 3.9) were dropped for one on 3.10, since
+  `requires-python` is `>=3.10`.
+* `test_embed_of_a_relaxed_chain` sets `surface._WINDOW` empty, so that R5.1 gets a relaxed chain with every
+  numpy and scipy; checked on Python 3.10 with numpy 2.2 and scipy 1.15.
 
 * **Notebooks:**
   * Strip the outputs of `pbc-surface-plots.ipynb`. It is 3.8 MB because the nbstripout hook isn't
@@ -162,7 +183,7 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
 1. Packaging PR: data file, `obc.py` out of the wheel, plotly in the hatch envs, Python and version bump.
 2. Factory, top-level exports, `GraphExtended`, the lattice-data methods, and `from_relators`, with tests
    and doctests (done).
-3. Notebooks, docs, README, changelog and CI. Release v1.6.0, "Periodic boundary conditions", with the 3D
-   plots included.
+3. Notebooks, docs, README, changelog and CI (done). Then the GRC PR, and release v1.6.0, "Periodic boundary
+   conditions", with the 3D plots included (set the date in the CHANGELOG).
 4. 2D unfolding via `obc.py` (v1.6.x).
 5. Beyond Conder (`pbc_beyond_conder.md`) and 3D plots for multigraphs.
