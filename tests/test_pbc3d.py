@@ -2,7 +2,8 @@
 
 The pictures are checked for what they draw (one trace or collection per part, the right number of points, the colours
 of the tiles and of site values), not for how they look.  The hidden-line test of the matplotlib pictures is checked
-on a sphere and a single triangle, and the example script end to end.
+on a sphere and a single triangle, and the example script end to end.  plotly is optional (``pip install
+hypertiling[plot3d]``): without it, only the tests of the plotly pictures are skipped.
 """
 import importlib.util
 import sys
@@ -22,7 +23,8 @@ from hypertiling.graphics import pbc3d  # noqa: E402
 from hypertiling.graphics.pbc3d import plot_net, plot_pbc_graph_3d  # noqa: E402
 from hypertiling.pbc import HyperbolicPBCGraph, surface  # noqa: E402
 
-go = pytest.importorskip("plotly.graph_objects")
+needs_plotly = pytest.mark.skipif(importlib.util.find_spec("plotly") is None,
+                                  reason="plotly is not installed (pip install hypertiling[plot3d])")
 
 
 @lru_cache(maxsize=None)
@@ -49,6 +51,7 @@ def _trace(fig, name):
     return next(t for t in fig.data if t.name == name)
 
 
+@needs_plotly
 def test_plotly_figure():
     emb = _embedding()
     fig = plot_pbc_graph_3d(emb, title="R2.1")
@@ -74,6 +77,7 @@ def test_plotly_figure():
     assert fig.layout.title.text == "R2.1" and not fig.layout.showlegend
 
 
+@needs_plotly
 def test_plotly_figure_with_values_and_meridians():
     emb = _embedding()
     values = np.linspace(-1, 3, 16)
@@ -117,6 +121,7 @@ def test_colors():
             pbc3d._colors(bad, 4, "site")
 
 
+@needs_plotly
 def test_plotly_figure_with_colors_and_edge_values():
     """Site colours shade the sites and their tiles; edge values colour the edges on a scale with its own colour bar,
     beside that of site values; edge colours colour each edge."""
@@ -187,6 +192,7 @@ def test_matplotlib_axes_with_colors():
     assert (is_red | is_blue).all() and is_red.sum() == (emb.site % 2 == 0).sum()
 
 
+@needs_plotly
 def test_title_lines():
     """Lines of a title: plotly sets those after the first smaller, below it, and makes room for them."""
     emb = _embedding()
@@ -194,7 +200,11 @@ def test_title_lines():
     assert fig.layout.title.text == ("one<br><span style='font-size:13px'>two</span>"
                                      "<br><span style='font-size:13px'>three</span>")
     assert fig.layout.margin.t == 90 and plot_pbc_graph_3d(emb, title="one").layout.margin.t == 50
-    ax = plot_pbc_graph_3d(emb, backend="matplotlib", title="one\ntwo")
+
+
+def test_title_lines_matplotlib():
+    """matplotlib keeps the lines of a title as they are."""
+    ax = plot_pbc_graph_3d(_embedding(), backend="matplotlib", title="one\ntwo")
     assert ax.get_title() == "one\ntwo"
 
 
@@ -222,18 +232,19 @@ def test_plot_rejects(monkeypatch):
         plot_pbc_graph_3d(emb, ax=plt.figure().add_subplot(projection="3d"))
     with pytest.raises(ValueError, match="ax must be a 3D axes"):
         plot_pbc_graph_3d(emb, backend="matplotlib", ax=plt.figure().add_subplot())
+    # the values and colours are checked alike for both backends; matplotlib needs no plotly
     with pytest.raises(ValueError, match="one value for each of the 16 sites"):
-        plot_pbc_graph_3d(emb, site_values=np.zeros(15))
+        plot_pbc_graph_3d(emb, site_values=np.zeros(15), backend="matplotlib")
     with pytest.raises(ValueError, match="must be finite"):
-        plot_pbc_graph_3d(emb, site_values=np.full(16, np.nan))
+        plot_pbc_graph_3d(emb, site_values=np.full(16, np.nan), backend="matplotlib")
     with pytest.raises(ValueError, match="edge_values needs one value for each of the 24 edges"):
-        plot_pbc_graph_3d(emb, edge_values=np.zeros(16))
+        plot_pbc_graph_3d(emb, edge_values=np.zeros(16), backend="matplotlib")
     with pytest.raises(ValueError, match="give site_values or site_colors, not both"):
-        plot_pbc_graph_3d(emb, site_values=np.zeros(16), site_colors="red")
+        plot_pbc_graph_3d(emb, site_values=np.zeros(16), site_colors="red", backend="matplotlib")
     with pytest.raises(ValueError, match="give edge_values or edge_colors, not both"):
-        plot_pbc_graph_3d(emb, edge_values=np.zeros(24), edge_colors="red")
+        plot_pbc_graph_3d(emb, edge_values=np.zeros(24), edge_colors="red", backend="matplotlib")
     with pytest.raises(ValueError, match="edge_colors needs one colour"):
-        plot_pbc_graph_3d(emb, edge_colors=["red"] * 3)
+        plot_pbc_graph_3d(emb, edge_colors=["red"] * 3, backend="matplotlib")
     with pytest.raises(ValueError, match="simple lattices only"):
         plot_pbc_graph_3d(HyperbolicPBCGraph(4, 8, "R2.3"), backend="matplotlib")
     monkeypatch.setitem(sys.modules, "plotly", None)
@@ -277,20 +288,13 @@ def _example():
 
 
 def test_example_script(tmp_path, capsys):
+    """The example script: the list of lattices, and pictures with matplotlib."""
     example = _example()
     assert example.main(["7", "3"]) is None
     assert "R3.1*" in capsys.readouterr().out
-    fig = example.main(["3", "8", "R2.1", "--eigenvector", "1", "--meridians", "--out", str(tmp_path / "a.html")])
-    assert (tmp_path / "a.html").stat().st_size > 1e6 and "eigenvector 1" in fig.layout.title.text
-    assert fig.layout.title.text.startswith("{3,8} lattice R2.1: 16 sites (3-gons, 8 at every vertex)")
-    assert 'HyperbolicPBCGraph(3, 8, "R2.1"): the regular map R2.1 {3,8}' in fig.layout.title.text
     ax = example.main(["3", "8", "R2.1", "--no-tiles", "--out", str(tmp_path / "a.png"),
                        "--net", str(tmp_path / "net.png")])
     assert (tmp_path / "a.png").exists() and (tmp_path / "net.png").exists() and ax.name == "3d"
-    fig = example.main(["3", "8", "R2.1", "--eigenvector", "3", "--edge-energy", "--relax", "0", "--flare", "0",
-                        "--out", str(tmp_path / "b.html")])
-    edges = next(t for t in fig.data if t.name == "edges")
-    assert edges.line.showscale and "edges: (v_c - v_d)^2" in fig.layout.title.text
     ax = example.main(["7", "3", "R3.1*", "--colouring", "--rows", "2", "--out", str(tmp_path / "c.png")])
     assert ax.get_title().split("\n") == [
         "{7,3} lattice R3.1*: 24 sites (7-gons, 3 at every vertex) on a surface of genus 3",
@@ -304,3 +308,17 @@ def test_example_script(tmp_path, capsys):
     assert abs(eigenvalue) < 1e-9 and np.allclose(mode, mode[0])
     colour, count = example.colouring(nbrs)
     assert all(colour[c] != colour[d] for c in range(len(nbrs)) for d in nbrs[c]) and count == max(colour) + 1
+
+
+@needs_plotly
+def test_example_script_html(tmp_path):
+    """The example script: interactive pictures with plotly."""
+    example = _example()
+    fig = example.main(["3", "8", "R2.1", "--eigenvector", "1", "--meridians", "--out", str(tmp_path / "a.html")])
+    assert (tmp_path / "a.html").stat().st_size > 1e6 and "eigenvector 1" in fig.layout.title.text
+    assert fig.layout.title.text.startswith("{3,8} lattice R2.1: 16 sites (3-gons, 8 at every vertex)")
+    assert 'HyperbolicPBCGraph(3, 8, "R2.1"): the regular map R2.1 {3,8}' in fig.layout.title.text
+    fig = example.main(["3", "8", "R2.1", "--eigenvector", "3", "--edge-energy", "--relax", "0", "--flare", "0",
+                        "--out", str(tmp_path / "b.html")])
+    edges = next(t for t in fig.data if t.name == "edges")
+    assert edges.line.showscale and "edges: (v_c - v_d)^2" in fig.layout.title.text

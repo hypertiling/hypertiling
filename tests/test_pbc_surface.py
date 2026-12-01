@@ -1887,10 +1887,14 @@ def test_embed(name):
     assert set(emb.site.tolist()) == set(range(len(_lattice(name).nbrs)))  # every tile shows
 
 
-def test_embed_of_a_relaxed_chain():
-    """R5.1 needs a relaxed chain: the spine leaves a meridian elsewhere than at the twin of its arrival, so a handle
-    twists, and the curves wind around its tube without crossing.  (R4.1 did too, until the chain kept off the
-    sites.)"""
+def test_embed_of_a_relaxed_chain(monkeypatch):
+    """In a relaxed chain of R5.1, the spine leaves a meridian elsewhere than at the twin of its arrival, so a handle
+    twists, and the curves wind around its tube without crossing.
+
+    Whether R5.1 needs a relaxed chain depends on numpy and scipy: it does with numpy 2.5 and scipy 1.18, but not with
+    numpy 2.2 and scipy 1.15.  An empty window leaves no room for a strict chain, so the chain is relaxed with
+    either."""
+    monkeypatch.setattr(surface, "_WINDOW", (2.0, 2.0))
     lattice = graph.map_graph(_menu_item("R5.1"))
     part = surface.sphere_part(surface.net(lattice))
     emb = surface.embed(part)
