@@ -163,7 +163,8 @@ class AnimatorPath:
             self.data_frames = data_frames
         self.s_coords = self._stretch_coords_geodesic(self.coords, self.path_frames)
         self.s_data = self._stretch_data(data, self.data_frames, len(self.s_coords))
-        self.frames = np.min([len(self.s_coords), len(self.s_data)])
+        # a Python int: matplotlib uses frames as the maxlen of a deque, which rejects numpy integers
+        self.frames = min(len(self.s_coords), len(self.s_data))
 
         self.anim = animation.FuncAnimation(fig, self._update, frames=self.frames, **animargs)
         self.kwargs = kwargs
