@@ -99,7 +99,21 @@ class ConderMap(NamedTuple):
 
 
 class MenuItem(NamedTuple):
-    """One row of :func:`pbc_menu`."""
+    """One row of :func:`pbc_menu`.
+
+    Attributes
+    ----------
+    label : str
+        Conder's label of the map, ``"Rg.n"``, with ``*`` added for the dual of a listed map.
+    genus : int
+        Genus of the surface.
+    sites : int
+        Number of sites.
+    multiplicity : int
+        Largest number of edges two sites share (1 for a simple lattice).
+    self_dual : bool
+        Whether the map is isomorphic to its dual.
+    """
 
     label: str
     genus: int

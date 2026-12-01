@@ -573,7 +573,7 @@ def plot_pbc_graph_3d(emb, *, site_values=None, site_colors=None, edge_values=No
         compared; by default the least and the greatest value.  Values outside it take the colour at its end.  A range
         around 0 is made symmetric for the diverging scale; with cmap it is used as given.
     title : str, optional
-        Lines separated by ``"\n"``; with plotly, the lines after the first are set smaller.
+        Lines separated by ``"\\n"``; with plotly, the lines after the first are set smaller.
     view : (float, float), default (35, -60)
         Elevation and azimuth of the eye in degrees, as in matplotlib's ``view_init``.  The handles lie around the
         equator (elevation 0), or along a spiral in several rows at high genus.
