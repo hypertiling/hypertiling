@@ -42,6 +42,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install .
 
+      - name: Check Packaged Data
+        # pbc_menu reads Conder's table from the installed package data
+        run: |
+          cd /tmp
+          python -c "import hypertiling.pbc as pbc; print(len(pbc.pbc_menu(7, 3)))"
+
 
   install-local-numba:
     runs-on: ubuntu-latest

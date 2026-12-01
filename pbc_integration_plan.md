@@ -3,8 +3,8 @@
 Goal: PBC lattices should be created, simulated on and plotted exactly the way users already handle
 open lattices.
 
-State: branch `pbc` at 0fd0916 (2026-11-30). All 1,465 pbc tests pass in 81 s; 16 slow ones are
-deselected by default.
+State: branch `pbc`, step 1 (packaging) done on 2026-12-01. The full suite passes (1,540 tests); 16
+slow ones are deselected by default.
 
 ## How hypertiling is used today
 
@@ -30,11 +30,15 @@ deselected by default.
 | Notes | `pbc_construction.md`, `pbc_plot3d_plan.md`, `pbc_beyond_conder.md` | Dev notes. |
 
 Still missing: nothing is reachable from `import hypertiling` or the factory, there is no docs page, no
-changelog entry and no README section, and a normal install is broken (step 1).
+changelog entry and no README section.
 
 ## Plan
 
-### 1. Packaging (blocker)
+### 1. Packaging (done)
+
+Done as listed below. The CI check runs `hypertiling.pbc.pbc_menu`, since the top-level export comes in
+step 2. `obc.py` now lives in `hypertiling/experimental/` (still in the wheel, but behind the
+experimental warning); `tools/bench_obc_relators.py` imports it from there.
 
 * **Data file missing from the wheel** (rechecked at 0fd0916). The wheel has every pbc module but not
   `data/regular_orientable_maps_301.tsv.gz`, so `pbc_menu` fails after `pip install`. Fix: add
@@ -111,8 +115,8 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
 * **Tests.** `test_pbc3d.py` calls `pytest.importorskip("plotly...")` at module level. Without plotly it
   therefore also skips the matplotlib tests and the example-script test. Move the skip onto the plotly
   tests.
-* **Branch.** Move the GRC odd-q fix (d7d0e32, f9e4804) into its own PR. Keep the still-untracked
-  `gap/Graph_from_relations.g` as `tools/gap/`, the reference for the GAP cross-check.
+* **Branch.** Move the GRC odd-q fix (d7d0e32, f9e4804) into its own PR. (`Graph_from_relations.g`, the
+  reference for the GAP cross-check, is now in `tools/gap/`.)
 
 ### 4. Plotting
 

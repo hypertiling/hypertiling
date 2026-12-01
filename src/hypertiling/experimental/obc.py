@@ -74,7 +74,7 @@ from .. import check_numba
 from ..kernel_abc import Graph
 from ..kernel.hyperpolygon import HyperPolygon
 from ..util import _check_hyperbolic, fundamental_radius
-from . import todd_coxeter
+from ..pbc import todd_coxeter
 
 if check_numba.AVAILABLE:
     from numba import njit

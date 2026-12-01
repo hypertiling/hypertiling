@@ -1,4 +1,4 @@
-"""Checks of the draft hypertiling.pbc.obc: open lattices from the triangle relators of the PBC code."""
+"""Checks of the draft hypertiling.experimental.obc: open lattices from the triangle relators of the PBC code."""
 
 import numpy as np
 import pytest
@@ -11,7 +11,7 @@ from hypertiling.kernel.SRG import StaticRotationalGraph
 from hypertiling.kernel.SRS import StaticRotationalSector
 from hypertiling.kernel_abc import MAGICANGLE
 from hypertiling.pbc import conder, todd_coxeter
-from hypertiling.pbc.obc import (RelatorTiling, TruncatedEnumeration, group_relators, relator_lattice,
+from hypertiling.experimental.obc import (RelatorTiling, TruncatedEnumeration, group_relators, relator_lattice,
                                  vertex_layer_sizes)
 from hypertiling.util import n_cell_centered
 

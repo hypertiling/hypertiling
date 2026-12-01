@@ -1,4 +1,4 @@
-"""Benchmark: open {p,q} lattices from the PBC relators (hypertiling.pbc.obc, a draft) against GRC.
+"""Benchmark: open {p,q} lattices from the PBC relators (hypertiling.experimental.obc, a draft) against GRC.
 
 Every pipeline ends with the same two products: cell positions, an (N, p+1) complex array
 [centre, vertices], and the adjacency matrix as scipy CSR.  Times are the best of a few runs after a
@@ -22,7 +22,8 @@ from hypertiling import operators  # noqa: E402
 from hypertiling.kernel import GRC_util  # noqa: E402
 from hypertiling.kernel.GRC import GRC  # noqa: E402
 from hypertiling.kernel.SRG import StaticRotationalGraph  # noqa: E402
-from hypertiling.pbc import obc, todd_coxeter  # noqa: E402
+from hypertiling.experimental import obc  # noqa: E402
+from hypertiling.pbc import todd_coxeter  # noqa: E402
 
 
 def best(f, repeat=3):
