@@ -146,8 +146,14 @@ class HyperbolicPBCGraph(GraphExtended):
 
     :meth:`from_relators` builds the lattice of a regular map outside the menu, such as a torus.
 
-    Please cite Conder's census when you use these lattices: M. Conder, Regular orientable maps of genus
-    2 to 301, https://www.math.auckland.ac.nz/~conder/RegularOrientableMaps301.txt
+    Please cite Conder's census when you use these lattices:
+
+    * M. Conder and P. Dobcsányi, Determination of all regular maps of small genus, J. Combin. Theory
+      Ser. B 81, 224-242 (2001), https://doi.org/10.1006/jctb.2000.2008
+    * M. Conder, Regular maps and hypermaps of Euler characteristic -1 to -200, J. Combin. Theory
+      Ser. B 99, 455-459 (2009), https://doi.org/10.1016/j.jctb.2008.09.003
+    * M. Conder, Regular orientable maps of genus 2 to 301 (2012, corrected 2013),
+      https://www.math.auckland.ac.nz/~conder/RegularOrientableMaps301.txt
 
     Attributes
     ----------
