@@ -143,7 +143,10 @@ unit-test-plain:
         - python3 -m tests.test_dynamic
         - python3 -m tests.test_neighbours
         - python3 -m tests.test_compare_neighbours
-        
+
+        - echo "Testing periodic lattices (hypertiling.pbc) without numba"
+        - python3 -m pytest tests/test_pbc_api.py tests/test_pbc.py tests/test_pbc_graph.py tests/test_pbc_surface.py tests/test_pbc3d.py
+
         - echo "Testing reflection kernel without numba"
         #- python3 -m tests.test_reflectionkernel
         #- python3 -m tests.test_grg
@@ -168,7 +171,10 @@ unit-test-fancy:
         - python3 -m tests.test_dynamic
         - python3 -m tests.test_neighbours
         - python3 -m tests.test_compare_neighbours
-        
+
+        - echo "Testing periodic lattices (hypertiling.pbc) with numba"
+        - python3 -m pytest tests/test_pbc_api.py tests/test_pbc_obc.py
+
         - echo "Testing reflection kernel with numba"
         #- python3 -m tests.test_reflectionkernel
         #- python3 -m tests.test_grg

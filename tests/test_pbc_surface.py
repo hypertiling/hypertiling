@@ -1933,7 +1933,9 @@ def test_flare():
 def test_embed_of_a_lattice_and_of_a_pbc_graph():
     a, b = surface.embed(_lattice("R2.1")), surface.embed(HyperbolicPBCGraph(3, 8, "R2.1"))
     c = _embedding("R2.1")
+    edges = HyperbolicPBCGraph(3, 8, "R2.1").get_edges()  # the edges of the embedding are those of the lattice
     for x, y, z in [(a.sites, b.sites, c.sites), (a.vertices, b.vertices, c.vertices), (a.site, b.site, c.site),
+                    (a.edges, b.edges, edges),
                     (np.concatenate(a.curves), np.concatenate(b.curves), np.concatenate(c.curves))]:
         np.testing.assert_array_equal(x, y)
         np.testing.assert_array_equal(x, z)

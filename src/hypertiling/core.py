@@ -12,6 +12,7 @@ from .kernel.GRG import GenerativeReflectionGraph
 from .kernel.GRGS import GenerativeReflectionGraphStatic
 from .kernel.GRC import GRC
 from .kernel.GRCT import GRCT
+from .pbc.lattice import HyperbolicPBCGraph
 from enum import Enum
 
 TILINGS = {
@@ -30,7 +31,8 @@ GRAPHS = {
     "GRG": GenerativeReflectionGraph,
     "GRGS": GenerativeReflectionGraphStatic,
     "GRC": GRC,
-    "GRCT": GRCT
+    "GRCT": GRCT,
+    "PBC": HyperbolicPBCGraph
 }
 
 
@@ -51,6 +53,7 @@ class GraphKernels(Enum):
     GenerativeReflectionGraphStatic = "GRGS"
     GRC = "GRC"
     GRCT = "GRCT"
+    PBC = "PBC"
 
 
 def HyperbolicTiling(*args, kernel: Union[TilingKernels, str] = TilingKernels.StaticRotationalSector,
@@ -106,7 +109,7 @@ def HyperbolicGraph(*args, kernel: Union[GraphKernels, str] = GraphKernels.Gener
     """
     The factory pattern  function which invokes a hyperbolic graph
     Select your kernel using the "kernel" attribute
-    
+
     Parameters
     ----------
     *args: List[int]
@@ -114,10 +117,19 @@ def HyperbolicGraph(*args, kernel: Union[GraphKernels, str] = GraphKernels.Gener
         q: int
         Optional[r: int]
         n: int
+
+        For the PBC kernel (periodic boundary conditions), n is the number of sites, or a label of
+        hypertiling.pbc_menu(p, q) as a str.
     kernel : GraphExtended
         sets the construction kernel
     **kwargs : dictionary
         further keyword arguments to be passed to the kernel
+
+    Examples
+    --------
+    >>> G = HyperbolicGraph(7, 3, 24, kernel="PBC")  # 24 heptagons with periodic boundary conditions
+    >>> len(G), len(G.get_nbrs(0))
+    (24, 7)
     """
 
     if isinstance(kernel, GraphKernels):
@@ -142,6 +154,9 @@ def HyperbolicGraph(*args, kernel: Union[GraphKernels, str] = GraphKernels.Gener
     elif kernel == "GRCT":
         htprint("Status", "Schwarzian triangle with (p, q, r) with n layers selected")
         kwargs["nbrs"] = True
+    elif kernel == "PBC":
+        htprint("Status", "Parameter n is interpreted as number of sites, or as a label of pbc_menu(p, q). "
+                          "Compare documentation.")
     try:
         return GRAPHS[kernel](*args, **kwargs)
     except KeyError as e:

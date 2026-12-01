@@ -3,8 +3,8 @@
 Goal: PBC lattices should be created, simulated on and plotted exactly the way users already handle
 open lattices.
 
-State: branch `pbc`, step 1 (packaging) done on 2026-12-01. The full suite passes (1,540 tests); 16
-slow ones are deselected by default.
+State: branch `pbc`, steps 1 (packaging) and 2 (public API) done on 2026-12-01. The full suite passes
+(1,705 tests); 16 slow ones are deselected by default.
 
 ## How hypertiling is used today
 
@@ -24,20 +24,18 @@ slow ones are deselected by default.
 
 | Part | Code | State |
 |---|---|---|
-| Lattices | `pbc/conder.py`, `todd_coxeter.py`, `words.py`, `graph.py`, `lattice.py` (`HyperbolicPBCGraph`, `pbc_menu`) | Done. Cross-checked against GAP; Conder's table checked (`tools/check_conder_table.py`). Works with `operators.*` unchanged. |
+| Lattices | `pbc/conder.py`, `todd_coxeter.py`, `words.py`, `graph.py`, `lattice.py` (`HyperbolicPBCGraph`, `pbc_menu`) | Done. Cross-checked against GAP; Conder's table checked (`tools/check_conder_table.py`). Works with `operators.*` unchanged. Public since step 2: `ht.HyperbolicGraph(p, q, n, kernel="PBC")`, `ht.HyperbolicPBCGraph`, `ht.pbc_menu`. |
 | 3D plots | `pbc/surface.py` (`embed`, `net`, …), `graphics/pbc3d.py` (`plot_pbc_graph_3d`, `plot_net`), `plot3d` extra, `examples/pbc_plot3d.py`, `examples/pbc-surface-plots.ipynb` | Done (milestones 0–7 of `pbc_plot3d_plan.md`). Simple lattices of genus ≥ 1 only. `plot_pbc_graph_3d(G)` takes the lattice directly, like `plot_tiling(T)`. |
 | Open lattices from relators | `pbc/obc.py` (`RelatorTiling`) | A draft, not public API. It has the GRC interface plus cyclic neighbour lists. |
 | Notes | `pbc_construction.md`, `pbc_plot3d_plan.md`, `pbc_beyond_conder.md` | Dev notes. |
 
-Still missing: nothing is reachable from `import hypertiling` or the factory, there is no docs page, no
-changelog entry and no README section.
+Still missing: there is no docs page, no changelog entry and no README section.
 
 ## Plan
 
 ### 1. Packaging (done)
 
-Done as listed below. The CI check runs `hypertiling.pbc.pbc_menu`, since the top-level export comes in
-step 2. `obc.py` now lives in `hypertiling/experimental/` (still in the wheel, but behind the
+Done as listed below. The CI check of the packaged data runs `ht.pbc_menu` and the factory since step 2. `obc.py` now lives in `hypertiling/experimental/` (still in the wheel, but behind the
 experimental warning); `tools/bench_obc_relators.py` imports it from there.
 
 * **Data file missing from the wheel** (rechecked at 0fd0916). The wheel has every pbc module but not
@@ -51,7 +49,24 @@ experimental warning); `tools/bench_obc_relators.py` imports it from there.
 * Set `requires-python = ">=3.10"`: pbc needs 3.9, the SVG code uses `tuple[...]`, and CI tests 3.10 and
   later. Bump the version to 1.6.0 in `pyproject.toml` and `__init__.py`.
 
-### 2. Public API: same entry point as every other lattice
+### 2. Public API: same entry point as every other lattice (done)
+
+Done as listed below, with tests in `tests/test_pbc_api.py`. Details settled on the way:
+
+* `HyperbolicPBCGraph(p, q, n)` takes the size as `n`, like every kernel; the Status message of the
+  factory says so, and another one names the other lattices of the same size.
+* A self-dual map is listed once, but `"Rg.n*"` also selects its dual (an isomorphic lattice whose sites
+  are the vertices of Rg.n), so `dual()` always toggles the `*`.
+* `from_relators(p, q, relators, *, max_cosets)` also takes the flat and spherical types. `GraphExtended`
+  has only hyperbolic lengths, so their `r`, `h`, `hd` and `hr` are nan. `label` and `map` are None, and
+  `relators` keeps the relators; `dual()` works for these lattices too.
+* `get_vertex_cycles()` numbers the vertices as the corners of `surface.flag_mesh`, in the same sense as
+  the neighbour lists. `dual()` numbers its sites on its own.
+* `get_edges()`, `graph._other_sides` and `surface.flag_mesh` share `graph._edge_sides`.
+* `G[i]` gives `G.get_nbrs(i)`, as in the other graph kernels.
+* CI (pulled forward from step 3): the CI-run `test_core.py` and `test_neighbours.py` build PBC lattices
+  through the factory; the plain jobs (GitHub and GitLab) run the pbc tests, the numba jobs
+  `test_pbc_api.py` and `test_pbc_obc.py`; the packaged-data check uses `ht.pbc_menu` and the factory.
 
 ```python
 import hypertiling as ht
@@ -92,7 +107,11 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
 
 * **Notebooks:**
   * Strip the outputs of `pbc-surface-plots.ipynb`. It is 3.8 MB because the nbstripout hook isn't
-    installed in this clone; running `pre-commit install` prevents a repeat.
+    installed in this clone; running `pre-commit install` prevents a repeat. Also set its kernelspec to
+    `python3`, as in the other notebooks: it names the local kernel `hyper-venv`, so `hatch run test:nb`
+    (the CI job `test-examples`) fails with `NoSuchKernel`. With `--nbmake-kernel=python3` it runs.
+  * `animations.ipynb` fails in `matplotlib.animation.FuncAnimation` with matplotlib 3.11 ("an integer is
+    required" for `save_count`), independent of pbc.
   * Add a first-steps `examples/pbc.ipynb`: menu, lattice, Laplacian spectrum, a short Ising run, open
     vs. periodic boundaries. End it with a pointer to the surface-plot notebook.
   * Then delete `examples/pbc_demo.py`. It still imports the private `_other_sides`, and its homology
@@ -107,14 +126,18 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
   hypertiling[plot3d]`, and a CHANGELOG v1.6 entry. Ask users to cite Conder's census in the README, the
   docs and the `HyperbolicPBCGraph` docstring.
 * **CI:**
-  * Add `test_pbc.py`, `test_pbc_graph.py`, `test_pbc_surface.py` and `test_pbc3d.py` to the plain job:
-    they need no numba.
-  * Add `test_pbc_obc.py` to the numba job; its pure-Python fallback is very slow.
+  * Done in step 2: the pbc tests in the plain job (they need no numba), `test_pbc_obc.py` in the numba
+    job (its pure-Python fallback is very slow).
   * Install `plot3d` in the coverage job.
   * Run the `slow` sweeps only on `workflow_dispatch`.
 * **Tests.** `test_pbc3d.py` calls `pytest.importorskip("plotly...")` at module level. Without plotly it
   therefore also skips the matplotlib tests and the example-script test. Move the skip onto the plotly
   tests.
+* **Python 3.10.** `test_embed_of_a_relaxed_chain` fails on Python 3.10, with numpy 2.2 and scipy 1.15
+  (the newest for 3.10) as well as with numpy 1.26 and scipy 1.11. There R5.1 gets a valid embedding
+  without a relaxed chain, so the test's premise does not hold; it passes with numpy 2.5 and scipy 1.18
+  on 3.12 and 3.14. Every other test passes on these stacks. GitHub CI runs the test on 3.12 and later
+  only, but GitLab's `tests-full-cov` uses `python:3.10`.
 * **Branch.** Move the GRC odd-q fix (d7d0e32, f9e4804) into its own PR. (`Graph_from_relations.g`, the
   reference for the GAP cross-check, is now in `tools/gap/`.)
 
@@ -138,7 +161,7 @@ plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")
 
 1. Packaging PR: data file, `obc.py` out of the wheel, plotly in the hatch envs, Python and version bump.
 2. Factory, top-level exports, `GraphExtended`, the lattice-data methods, and `from_relators`, with tests
-   and doctests.
+   and doctests (done).
 3. Notebooks, docs, README, changelog and CI. Release v1.6.0, "Periodic boundary conditions", with the 3D
    plots included.
 4. 2D unfolding via `obc.py` (v1.6.x).

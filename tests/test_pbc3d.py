@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from mpl_toolkits.mplot3d.art3d import Line3DCollection, Path3DCollection, Poly3DCollection  # noqa: E402
 
+from hypertiling import HyperbolicGraph  # noqa: E402
 from hypertiling.graphics import pbc3d  # noqa: E402
 from hypertiling.graphics.pbc3d import plot_net, plot_pbc_graph_3d  # noqa: E402
 from hypertiling.pbc import HyperbolicPBCGraph, surface  # noqa: E402
@@ -200,6 +201,17 @@ def test_title_lines():
 def test_plot_a_lattice():
     ax = plot_pbc_graph_3d(HyperbolicPBCGraph(3, 8, "R2.1"), backend="matplotlib", tiles=False)
     assert len(ax.collections[0].get_facecolor()) == len(_embedding().triangles)
+
+
+@pytest.mark.parametrize("make", [lambda: HyperbolicGraph(3, 8, 16, kernel="PBC"),
+                                  lambda: HyperbolicPBCGraph.from_relators(4, 4, "(R * S^-1)^4")])
+def test_plot_any_periodic_lattice(make):
+    """A lattice from the factory or from relators (here a torus) is drawn as it is, as plot_tiling draws a tiling."""
+    g = make()
+    emb = surface.embed(g)
+    np.testing.assert_array_equal(emb.edges, g.get_edges())
+    ax = plot_pbc_graph_3d(g, backend="matplotlib", tiles=False, site_values=np.arange(g.n))
+    assert len(ax.collections[0].get_facecolor()) == len(emb.triangles)
 
 
 def test_plot_rejects(monkeypatch):

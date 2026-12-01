@@ -43,10 +43,10 @@ jobs:
           pip install .
 
       - name: Check Packaged Data
-        # pbc_menu reads Conder's table from the installed package data
+        # pbc_menu reads Conder's table from the installed package data, and the PBC kernel builds a lattice from it
         run: |
           cd /tmp
-          python -c "import hypertiling.pbc as pbc; print(len(pbc.pbc_menu(7, 3)))"
+          python -c "import hypertiling as ht; print(len(ht.pbc_menu(7, 3))); print(ht.HyperbolicGraph(7, 3, 24, kernel='PBC'))"
 
 
   install-local-numba:
@@ -194,6 +194,11 @@ jobs:
           python3 -m tests.test_neighbours
           python3 -m tests.test_compare_neighbours
 
+      - name: Run PBC Tests (No Numba)
+        # periodic lattices (hypertiling.pbc) need no numba; without plotly, test_pbc3d is skipped
+        run: |
+          python3 -m pytest tests/test_pbc_api.py tests/test_pbc.py tests/test_pbc_graph.py tests/test_pbc_surface.py tests/test_pbc3d.py
+
   unit-test-fancy:
     runs-on: ubuntu-latest
     needs: [install-local-numba]
@@ -219,6 +224,11 @@ jobs:
           python3 -m tests.test_dynamic
           python3 -m tests.test_neighbours
           python3 -m tests.test_compare_neighbours
+
+      - name: Run PBC Tests (With Numba)
+        # the draft open lattices from relators (hypertiling.experimental.obc) are slow without numba
+        run: |
+          python3 -m pytest tests/test_pbc_api.py tests/test_pbc_obc.py
 
 
 

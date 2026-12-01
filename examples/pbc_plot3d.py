@@ -54,7 +54,7 @@ def describe(g):
     else:
         source = f"the regular map {listed} {{{m.p},{m.q}}} in Conder's census" + (", self-dual" if m.self_dual else "")
     return [f"{{{g.p},{g.q}}} lattice {m.label}: {g.n} sites ({g.p}-gons, {g.q} at every vertex) on a surface of "
-            f"genus {m.genus}",
+            f"genus {g.genus}",
             f'HyperbolicPBCGraph({g.p}, {g.q}, "{m.label}"): {source}']
 
 

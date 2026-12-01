@@ -244,7 +244,7 @@ def flag_mesh(lattice):
     s = np.arange(count)
     c, k = s // p, s % p
     edge = np.asarray(sides, dtype=np.int64).ravel()  # the edge on side s
-    pairs = np.argsort(edge, kind="stable").reshape(-1, 2)  # the two sides of every edge, the smaller one first
+    pairs = graph._edge_sides(sides)  # the two sides of every edge, the smaller one first
     j = (pairs[edge, 0] != s).astype(np.int64)  # whether side s is the second side of its edge
     prev = c * p + (k - 1) % p
     mid = n + edge
@@ -2956,7 +2956,8 @@ class SurfaceEmbedding(NamedTuple):
         Every site, on the unit sphere.
     edges : ndarray of int64, shape (E, 2)
         The two sites of every edge of the lattice, with the numbers of ``lattice.sides``: the ends of its polyline in
-        the mesh, ``part.net.mesh.polylines[e, [0, -1]]``.
+        the mesh, ``part.net.mesh.polylines[e, [0, -1]]``, the same as
+        :meth:`~hypertiling.pbc.HyperbolicPBCGraph.get_edges` of the lattice.
     curves : list of ndarray of float64
         Every edge e as a curve in space, of shape (m_e, 3), from ``sites[edges[e, 0]]`` to ``sites[edges[e, 1]]``.  On
         the sphere it is the image of its polyline in the net, exactly, as arcs of great circles between its points:

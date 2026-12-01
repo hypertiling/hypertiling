@@ -135,11 +135,20 @@ def _neighbour_lists(perms, x, p, edges=None):
     return nbrs, sides
 
 
+def _edge_sides(sides):
+    """The two sides of every edge, as an (E, 2) array: row e holds the sides that edge e is on, the smaller first.
+
+    Side k of site c is numbered c * p + k, and every edge must be on two sides (see _tiling_problems).  Divided by
+    p, the rows give the two sites of every edge, as HyperbolicPBCGraph.get_edges and surface.flag_mesh use them.
+    """
+    edge = np.asarray(sides, dtype=np.int64).ravel()  # the edge on side c * p + k
+    return np.argsort(edge, kind="stable").reshape(-1, 2)
+
+
 def _other_sides(sides, p):
     """other[c * p + k] is the other side of the edge on side k of site c; every edge must be on two sides."""
-    edge = np.asarray(sides, dtype=np.int64).ravel()  # side k of site c is at c * p + k
-    pairs = np.argsort(edge, kind="stable").reshape(-1, 2)
-    other = np.empty_like(edge)
+    pairs = _edge_sides(sides)
+    other = np.empty(pairs.size, dtype=np.int64)
     other[pairs[:, 0]], other[pairs[:, 1]] = pairs[:, 1], pairs[:, 0]
     return other
 
