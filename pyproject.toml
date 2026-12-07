@@ -1,9 +1,9 @@
 [project]
 name = "hypertiling"
-version = "1.5.1"
+version = "1.6.0"
 description = "hypertiling is a high-performance Python library for the generation and visualization of regular hyperbolic lattices"
 readme = "README.md"
-requires-python = ">=3.5"
+requires-python = ">=3.10"
 authors = [
   { name = "Manuel Schrauth" },
   { name = "Yanick Thurn" },
@@ -32,6 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 numba = ["numba"]
+plot3d = ["plotly"]  # 3D pictures of periodic lattices on their surface (hypertiling.pbc)
 test = [
   "pytest",
   "pytest-cov",
@@ -65,6 +66,9 @@ nbbuild = [
 requires = ["setuptools>=43.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-data]
+"hypertiling.pbc" = ["data/*.tsv.gz"]
+
 # --- Hatch Environments ---
 
 [tool.hatch.envs.default]
@@ -76,7 +80,7 @@ examples = "jupyter nbconvert --to notebook --execute --inplace examples/*.ipynb
 lint = "black . && radon cc src/ -a"
 
 [tool.hatch.envs.test]
-features = ["test", "numba"]
+features = ["test", "numba", "plot3d"]
 
 [tool.hatch.envs.test.scripts]
 run = "pytest"
@@ -84,7 +88,7 @@ nb = "pytest --nbmake --nbmake-timeout=1200 examples/"
 cov = "pytest --cov"
 
 [tool.hatch.envs.doc]
-features = ["doc"]
+features = ["doc", "plot3d"]
 post-install-commands = ["python -m ipykernel install --user --name python3"]
 
 [tool.hatch.envs.doc.scripts]
@@ -94,7 +98,8 @@ clean = "rm -rf doc/_build"
 # --- Tool Configurations ---
 
 [tool.pytest.ini_options]
-addopts = "--doctest-modules"
+addopts = "--doctest-modules -m 'not slow'"
+markers = ["slow: full sweeps over Conder's data (deselected by default; run them with pytest -m slow)"]
 testpaths = ["src", "tests"]
 norecursedirs = [
   "hypervenv",

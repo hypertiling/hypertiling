@@ -55,43 +55,13 @@ install-slim:
     - dev
     - master
 
-install-python-3.7:
+install-python-3.10:
   stage: install
-  image: python:3.7
+  image: python:3.10
   script:
     - python3 --version
     - python3 -m venv hypervenv --without-pip --system-site-packages
     - source hypervenv/bin/activate
-    - pip install .
-  only:
-    - dev
-    - master
-
-install-python-3.5:
-  stage: install
-  image: python:3.5
-  script:
-    - python3 --version
-    - python3 -m venv hypervenv --without-pip --system-site-packages
-    - source hypervenv/bin/activate
-    - pip install .
-  only:
-    - dev
-    - master
-
-install-bullseye:
-  image: git.physik.uni-wuerzburg.de:25812/z03/pdi/debian:bullseye-gfortran-blas-lapack-fftw-hdf5-scipy3
-  stage: install
-  before_script:
-   # - apt-get update && apt-get install --assume-yes python3 python3-pip python3-venv python3-matplotlib
-   # - apt purge -y python3-setuptools # uninstal system setuptools, will be installed by pip later automatically
-   # - apt -y autoremove
-    - apt-get update && apt-get install --assume-yes python3 python3-pip python3-venv python3-matplotlib
-    - python3 --version
-    - python3 -m venv hypervenv --without-pip --system-site-packages
-    - source hypervenv/bin/activate
-  script:
-    - pip install --upgrade pip
     - pip install .
   only:
     - dev
@@ -143,7 +113,10 @@ unit-test-plain:
         - python3 -m tests.test_dynamic
         - python3 -m tests.test_neighbours
         - python3 -m tests.test_compare_neighbours
-        
+
+        - echo "Testing periodic lattices (hypertiling.pbc) without numba; without plotly, its tests are skipped"
+        - python3 -m pytest tests/test_pbc_api.py tests/test_pbc.py tests/test_pbc_graph.py tests/test_pbc_surface.py tests/test_pbc3d.py
+
         - echo "Testing reflection kernel without numba"
         #- python3 -m tests.test_reflectionkernel
         #- python3 -m tests.test_grg
@@ -168,7 +141,10 @@ unit-test-fancy:
         - python3 -m tests.test_dynamic
         - python3 -m tests.test_neighbours
         - python3 -m tests.test_compare_neighbours
-        
+
+        - echo "Testing periodic lattices (hypertiling.pbc) with numba"
+        - python3 -m pytest tests/test_pbc_api.py tests/test_pbc_obc.py
+
         - echo "Testing reflection kernel with numba"
         #- python3 -m tests.test_reflectionkernel
         #- python3 -m tests.test_grg
@@ -190,7 +166,7 @@ tests-full-cov:
     - pip install pytest
     - pip install pytest-cov
   script:
-    - pip install .[test]
+    - pip install .[test,plot3d]
 
     # COVERAGE BADGE
     - python -m pytest --doctest-modules --cov --cov-config=pyproject.toml --cov-branch --cov-report term --cov-report html:build/coverage --junitxml=report.xml
@@ -228,6 +204,21 @@ tests-full-cov:
       - build/badges
       #- env/   # too large ...
 
+
+
+# the full sweeps over Conder's census (pytest -m slow) are long (the sweep of the 3D nets alone takes about
+# 22 minutes), so they run only when started by hand
+slow-sweeps:
+  image: python:3.12
+  stage: test
+  when: manual
+  timeout: 4h
+  before_script:
+    - python -m venv env
+    - source env/bin/activate
+  script:
+    - pip install .[test,numba,plot3d]
+    - python3 -m pytest -m slow tests/
 
 
 # runs all jupyter notebooks in the examples folder to ensure they are functional

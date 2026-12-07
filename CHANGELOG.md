@@ -1,4 +1,41 @@
 
+## v1.6
+Date: unreleased
+
+This release adds **periodic boundary conditions**. An open hyperbolic lattice is mostly boundary: in a {7,3} lattice of 7 layers, 62% of the sites lie on it. A periodic lattice has no boundary. It closes onto itself on a surface of genus g ≥ 2, and every site has exactly p neighbours. The lattices come from Marston Conder's census of regular maps of genus 2 to 301, and they are created, simulated on and plotted like every other graph of hypertiling.
+
+### Periodic lattices (`hypertiling.pbc`)
+
+* **New graph kernel `"PBC"`**: `HyperbolicGraph(p, q, n, kernel="PBC")`, or `HyperbolicPBCGraph(p, q, n)`. The size n is a number of sites or a label of the menu, such as `"R3.1*"`.
+* **`pbc_menu(p, q)`** lists the periodic lattices of a type: label, genus, number of sites, edge multiplicity and self-duality. `simple=True` keeps only simple graphs, `max_sites` cuts the list off. It holds all 15,824 maps of the census, each with faces or with vertices as sites.
+* **Neighbour lists** in cyclic order, one entry per side, which work unchanged with `hypertiling.operators` and in Monte Carlo loops. In multigraphs, where neighbouring sites share several edges, the adjacency matrix counts the shared edges.
+* **Lattice data**: `get_edges()`, `get_vertex_cycles()` (the sites around every vertex), `genus` and `dual()`, the {q,p} lattice of the same map.
+* **`HyperbolicPBCGraph.from_relators(p, q, relators)`** builds the lattice of any regular map from its relators, also outside the census, such as tori of the flat lattices.
+* The lattices are built by our own Todd–Coxeter coset enumeration. For every map of the census, with faces and with vertices as sites, they agree exactly with those of GAP.
+
+### 3D plots (`hypertiling.graphics.pbc3d`)
+
+* **`plot_pbc_graph_3d(G)`** draws a simple periodic lattice on its surface, a sphere with g handles, interactively with plotly or as a static matplotlib picture. Values or colours on the sites and edges show data on the lattice.
+* **`plot_net`** draws the surface cut open into a disk, and **`hypertiling.pbc.surface.embed`** computes the embedding itself.
+* plotly is an optional dependency: `pip install hypertiling[plot3d]`.
+
+### Examples and documentation
+
+* New notebooks: `pbc.ipynb` (first steps: menu, lattices, Laplacian spectrum, Ising model with open and periodic boundaries) and `pbc-surface-plots.ipynb` (3D plots), and the script `examples/pbc_plot3d.py`.
+* New documentation page "Periodic boundary conditions": how the lattices are built and how the 3D pictures are made, with the API reference of `hypertiling.pbc`.
+* If you use the periodic lattices, please cite Conder's census (see the README).
+
+### Fixes
+
+* GRC kernel: for odd q and 3 ≤ n ≤ (q−1)/2 layers, the layer sizes were wrong or the construction failed.
+* `AnimatorPath` failed with matplotlib 3.7 and newer ("an integer is required").
+* The documentation build (`hatch run doc:build`) now includes the example notebooks.
+
+### Packaging
+
+* Python 3.10 or newer is required.
+
+
 ## v1.5
 Date: 2025-02-15
 

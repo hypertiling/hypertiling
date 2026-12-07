@@ -54,6 +54,15 @@ Welcome to the official hypertiling package documentation! This guide provides c
 
 
 .. toctree::
+   :maxdepth: 2
+   :caption: Periodic boundary conditions
+
+   pbc
+   ../examples/pbc
+   ../examples/pbc-surface-plots
+
+
+.. toctree::
    :maxdepth: 1
    :caption: Legacy
 

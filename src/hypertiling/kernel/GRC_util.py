@@ -58,13 +58,12 @@ def n2polyN(p, q, n):
     if q & 1:
         delta = (q - 1) // 2
 
+        # layers 2 to delta have no fillers; they start at layer delta + 1, if the tiling has that many layers
+        start = min(delta + 1, n)
         if delta < n:
-            start = delta + 1
             fillers[delta + n] = p + p
-            for i in range(2, start):
-                lengths[i] = k * lengths[i - 1]
-        else:
-            start = 2
+        for i in range(2, start):
+            lengths[i] = k * lengths[i - 1]
 
         for i in range(start, n):
             i_delta = i - delta

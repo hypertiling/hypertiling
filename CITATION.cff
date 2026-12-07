@@ -52,3 +52,39 @@ keywords:
   - discrete-geometry
   - visualization
 license: MIT
+references:
+  # the periodic lattices (hypertiling.pbc) are built from Conder's census of regular maps
+  - type: article
+    authors:
+      - given-names: Marston
+        family-names: Conder
+      - given-names: Peter
+        family-names: Dobcsányi
+    title: Determination of all regular maps of small genus
+    journal: 'Journal of Combinatorial Theory, Series B'
+    volume: 81
+    issue: 2
+    start: 224
+    end: 242
+    year: 2001
+    doi: 10.1006/jctb.2000.2008
+  - type: article
+    authors:
+      - given-names: Marston
+        family-names: Conder
+    title: 'Regular maps and hypermaps of Euler characteristic −1 to −200'
+    journal: 'Journal of Combinatorial Theory, Series B'
+    volume: 99
+    issue: 2
+    start: 455
+    end: 459
+    year: 2009
+    doi: 10.1016/j.jctb.2008.09.003
+  - type: data
+    authors:
+      - given-names: Marston
+        family-names: Conder
+    title: Regular orientable maps of genus 2 to 301
+    year: 2012
+    notes: Corrected in 2013.
+    url: 'https://www.math.auckland.ac.nz/~conder/RegularOrientableMaps301.txt'

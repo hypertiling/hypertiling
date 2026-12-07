@@ -68,6 +68,27 @@ nlayers = 5
 T = HyperbolicTiling(p,q,nlayers) 
 ```
 
+## Periodic boundary conditions
+
+An open hyperbolic lattice is mostly boundary. A periodic lattice closes onto itself on a surface of genus g ≥ 2, so it has no boundary, and every site has exactly p neighbours. hypertiling builds these lattices from Marston Conder's census of regular maps of genus 2 to 301, and they work like every other graph: `get_nbrs_list()` goes into `hypertiling.operators`, and Monte Carlo codes call `get_nbrs(i)`.
+
+```python
+import hypertiling as ht
+from hypertiling.graphics.pbc3d import plot_pbc_graph_3d
+
+ht.pbc_menu(7, 3, simple=True)                       # what exists: label, genus, sites, multiplicity
+G = ht.HyperbolicGraph(7, 3, 24, kernel="PBC")       # by number of sites
+G = ht.HyperbolicGraph(7, 3, "R3.1*", kernel="PBC")  # by menu label
+G = ht.HyperbolicPBCGraph(7, 3, 24)                  # the same, without the factory
+plot_pbc_graph_3d(G, site_values=v).write_html("klein.html")  # v: one value per site
+```
+
+The 3D plots draw the lattice on its surface, a sphere with g handles. They need plotly, an optional dependency:
+```
+$ pip install hypertiling[plot3d]
+```
+The notebooks `examples/pbc.ipynb` and `examples/pbc-surface-plots.ipynb` show how to use the periodic lattices. If you use them, please cite Conder's census (see [Citation](#citation)).
+
 ## Documentation
 
 Further usage examples and a full API reference are available in our [documentation](https://gitpages.physik.uni-wuerzburg.de/hypertiling/hyperweb/doc/examples/quickstart.html).
@@ -128,6 +149,13 @@ Release publication:
 
 Further publications:
 > Yanick Thurn, Manuel Schrauth, Johanna Erdmenger. Hyperbolic tiling neighborhoods in O(1) time. [arXiv preprint](https://arxiv.org/abs/2508.04765)
+
+Periodic boundary conditions: if you use the periodic lattices (`hypertiling.pbc`), please also cite Conder's census of regular maps, which they are built from:
+> Marston Conder and Peter Dobcsányi. Determination of all regular maps of small genus. J. Combin. Theory Ser. B 81, 224–242 (2001). https://doi.org/10.1006/jctb.2000.2008
+
+> Marston Conder. Regular maps and hypermaps of Euler characteristic −1 to −200. J. Combin. Theory Ser. B 99, 455–459 (2009). https://doi.org/10.1016/j.jctb.2008.09.003
+
+> Marston Conder. Regular orientable maps of genus 2 to 301 (2012, corrected 2013). https://www.math.auckland.ac.nz/~conder/RegularOrientableMaps301.txt
 
 ## Examples
 

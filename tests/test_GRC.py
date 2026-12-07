@@ -1,4 +1,6 @@
 import unittest
+
+import pytest
 from hypertiling.core import HyperbolicTiling, TilingKernels, HyperbolicGraph, GraphKernels
 
 pqs = [
@@ -112,3 +114,27 @@ class TestOperators(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+# GRC_util.n2polyN used to read its arrays at negative indices for odd q with 3 <= n <= (q - 1)/2 layers, which gave
+# wrong layer sizes, an IndexError, or (with numba) reads of uninitialised memory.  The cases below cover that range.
+
+odd_q_small_n = [(3, 7, 3), (5, 11, 3), (13, 13, 3), (3, 13, 4), (4, 15, 5), (3, 15, 6), (5, 9, 4)]
+
+
+@pytest.mark.parametrize("p, q, n", odd_q_small_n + [(3, 7, 4), (3, 9, 5), (8, 8, 3), (4, 12, 3), (7, 3, 4)])
+def test_layer_sizes_match_the_gr_estimate(p, q, n):
+    from hypertiling.kernel.GRC_util import n2polyN
+    from hypertiling.kernel.GR_util import get_reflection_n_estimation
+    assert list(n2polyN(p, q, n)) == list(get_reflection_n_estimation(p, q, n))
+
+
+@pytest.mark.parametrize("p, q, n", odd_q_small_n)
+def test_graph_with_few_layers_for_odd_q(p, q, n):
+    g = HyperbolicGraph(p, q, n, kernel=GraphKernels.GRC)
+    assert len(g) == len(HyperbolicGraph(p, q, n, kernel=GraphKernels.GenerativeReflectionGraph))
+    nbrs = g.get_nbrs_list()
+    outer = max(g.get_reflection_level(i) for i in range(len(g)))
+    for i in range(len(g)):
+        assert all(i in nbrs[j] for j in nbrs[i])
+        if g.get_reflection_level(i) < outer:
+            assert len(set(nbrs[i])) == p and i not in nbrs[i]

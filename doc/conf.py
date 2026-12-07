@@ -10,9 +10,18 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
+import glob
 import os
+import shutil
 import sys
 sys.path.insert(0, os.path.abspath('..'))
+
+# The notebooks live in examples/ at the top of the repository, outside this source directory. The toctrees name them
+# ../examples/<name>, which Sphinx reads as examples/<name> here, so copy them into doc/examples (ignored by git).
+_here = os.path.dirname(os.path.abspath(__file__))
+os.makedirs(os.path.join(_here, 'examples'), exist_ok=True)
+for _notebook in glob.glob(os.path.join(_here, '..', 'examples', '*.ipynb')):
+    shutil.copy2(_notebook, os.path.join(_here, 'examples'))
 
 
 # -- Project information -----------------------------------------------------
@@ -63,5 +72,13 @@ html_static_path = ['_static']
 napoleon_google_docstring = False
 napoleon_numpy_docstring = True
 
+def _skip_namedtuple_fields(app, what, name, obj, skip, options):
+    """Skip the fields of a NamedTuple ("Alias for field number k"): its docstring describes them as Attributes."""
+    if (getattr(obj, '__doc__', None) or '').startswith('Alias for field number'):
+        return True
+    return None
+
+
 def setup(app):
     app.add_css_file('css/custom.css')
+    app.connect('autodoc-skip-member', _skip_namedtuple_fields)
